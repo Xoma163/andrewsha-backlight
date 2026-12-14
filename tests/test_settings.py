@@ -1,0 +1,461 @@
+import json
+import os
+import sys
+import unittest
+from dataclasses import asdict
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QIcon
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+
+from andrewsha_light.core.automation import OutputOptions, Settings
+from andrewsha_light.core.engine import Engine
+from andrewsha_light.core.library import Library
+from andrewsha_light.core.profiles import DEVICE_ZONES, Scene, profile_data
+from andrewsha_light.core.storage import load_profiles as load
+from andrewsha_light.core.storage import save_profiles as save
+from andrewsha_light.core.storage import write_json
+from andrewsha_light.hardware.devices import case_reports
+from andrewsha_light.platforms import data_dir, windows_local_dir
+from andrewsha_light.ui.app import Editor
+from andrewsha_light.ui.diagnostics import device_status, report
+from andrewsha_light.ui.tray import Controller, RulesPage, SettingsDialog
+
+
+class SettingsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.path = self.root / "profiles"
+        self.boot = self.root / "boot.json"
+        self.scenes = {"main": Scene.solid("#010203"), "Игры": Scene.solid("#332211")}
+        self.settings = Settings("main", {"game.exe": "Игры"})
+        self.library = Library(self.scenes, self.settings, ["#123456"])
+        write_json(self.boot, vars(self.scenes["main"]))
+        self.outputs = {d: Mock() for d in DEVICE_ZONES}
+
+    def test_windows_data_follows_project_or_standalone_package(self):
+        project = self.root.resolve() / "Проект"
+        module = project / "andrewsha_light/platforms.py"
+        module.parent.mkdir(parents=True)
+        module.touch()
+        with patch("andrewsha_light.platforms.__file__", str(module)):
+            self.assertEqual(data_dir(), project / "user")
+        with patch.object(sys, "frozen", True, create=True):
+            for package, expected in ((project / "dist", project), (self.root / "portable", self.root / "portable")):
+                with patch.object(sys, "executable", str(package / "andrewsha-light-editor/editor.exe")):
+                    self.assertEqual(data_dir(), expected / "user")
+
+    def test_installed_editor_uses_user_path_and_refuses_missing_target(self):
+        installed = self.root / "Program Files"
+        exe = installed / "andrewsha-light/editor/andrewsha-light-editor.exe"
+        with (patch.dict(os.environ, LOCALAPPDATA=str(self.root), ProgramFiles=str(installed)),
+              patch.object(sys, "frozen", True, create=True), patch.object(sys, "executable", str(exe))):
+            local = windows_local_dir()
+            self.assertEqual(data_dir(), local)
+            local.mkdir()
+            folder = self.root / "Мой проект/user"
+            (local / "user.path").write_text(str(folder), encoding="utf-8-sig")
+            with self.assertRaises(ValueError):
+                data_dir()
+            folder.mkdir(parents=True)
+            self.assertEqual(data_dir(), folder)
+
+    @patch("andrewsha_light.ui.tray.ForegroundWatcher")
+    @patch("andrewsha_light.ui.tray.QSystemTrayIcon")
+    @patch("andrewsha_light.ui.tray.request", return_value={"errors": {}})
+    def test_window_migrates_to_json_and_can_be_forgotten(self, request, tray, watcher):
+        tray.return_value.icon.return_value = QIcon()
+        path = self.root / "automation.json"
+        self.settings.save(path)
+        original = path.read_bytes()
+        geometry = self.root / "window.json"
+        legacy = self.root / "window.bin"
+        editor = Editor(self.path, self.scenes)
+        self.addCleanup(editor.deleteLater)
+        editor.setGeometry(60, 85, 1150, 750)
+        legacy.write_bytes(bytes(editor.saveGeometry()))
+        editor.move(0, 0)
+        control = Controller(editor)
+        self.assertFalse(legacy.exists())
+        saved = json.loads(geometry.read_text())
+        self.assertEqual(saved["x"], editor.geometry().x())
+        self.assertEqual(saved["width"], editor.width())
+        editor.setGeometry(110, 120, 1180, 760)
+        editor.setWindowState(Qt.WindowState.WindowMaximized)
+        control.save_geometry()
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(json.loads(geometry.read_text()),
+                         {"x": 110, "y": 120, "width": 1180, "height": 760, "maximized": True})
+        reopened = Editor(self.path, self.scenes)
+        self.addCleanup(reopened.deleteLater)
+        other = Controller(reopened)
+        self.assertTrue(reopened.isMaximized())
+        self.assertEqual(reopened.normalGeometry().topLeft(), editor.normalGeometry().topLeft())
+        self.library.settings.remember_window = False
+        other.commit(self.library, False, False)
+        other.save_geometry()
+        self.assertFalse(geometry.exists())
+
+    @patch("andrewsha_light.ui.tray.ForegroundWatcher")
+    @patch("andrewsha_light.ui.tray.QSystemTrayIcon")
+    @patch("andrewsha_light.ui.tray.request", return_value={"errors": {}})
+    def test_window_migration_keeps_legacy_on_write_error(self, request, tray, watcher):
+        tray.return_value.icon.return_value = QIcon()
+        editor = Editor(self.path, self.scenes)
+        self.addCleanup(editor.deleteLater)
+        legacy = self.root / "window.bin"
+        legacy.write_bytes(bytes(editor.saveGeometry()))
+        with patch("andrewsha_light.ui.tray.write_json", side_effect=OSError("disk full")) as write:
+            Controller(editor)
+        write.assert_called_once()
+        self.assertTrue(legacy.is_file())
+        self.assertFalse((self.root / "window.json").exists())
+
+    def test_old_settings_and_invalid_values(self):
+        settings = Settings.parse({"default": "Игры", "enabled": False}, self.scenes)
+        self.assertFalse(settings.enabled)
+        self.assertEqual(settings.delay_ms, 180)
+        self.assertEqual(settings.output.repeat_seconds, 5)
+        self.assertEqual(settings.output.fps, {"keyboard": 15, "case": 30, "memory": 15, "monitor": 60})
+        rates = settings.output.fps
+        for bad in ({"delay_ms": -1}, {"live": 1}, {"output": {"restore": "no"}},
+                    {"idle_screen": 1}, {"idle_enabled": "yes"}, {"idle_minutes": 0}, {"idle_minutes": 1441},
+                    {"output": {"keyboard_fps": 121}}, {"output": {"keyboard_fps": 60.0}},
+                    {"output": {"fps": {"keyboard": 30}}}, {"output": {"fps": {**rates, "monitor": 90}}},
+                    {"output": {"fps": {**rates, "memory": 15.0}}}, {"output": {"fps": {**rates, "gpu": 5}}},
+                    {"lengths": {"argb1": 241, "argb2": 1, "argb3": 1}}):
+            with self.assertRaises(ValueError):
+                Settings.parse(bad, self.scenes)
+
+    @patch("andrewsha_light.windows.diagnostics.service_state", side_effect=[4, None])
+    def test_diagnostics_distinguishes_missing_driver_disabled_and_disconnected(self, query):
+        status = {"output": {"devices": {"case": False}}, "errors": {"keyboard": "Нет USB"},
+                  "connected": ["case", "monitor"]}
+        self.assertEqual(device_status(status, "case")[0], "Отключено")
+        self.assertEqual(device_status(status, "monitor")[0], "Подключено")
+        self.assertEqual(device_status({}, "memory")[0], "Нет связи")
+        text = report(status, {"keyboard": "Razer"}, "OK")
+        self.assertIn("pawnio.eu", text)
+        self.assertIn("KVM", text)
+        self.assertIn("Нет USB", text)
+
+    def test_profile_migration_preserves_names_order_and_original(self):
+        scenes = {name: Scene.solid("#abcdef") for name in ("Ночной", "a:b", "a/b", "CON", "../x", "main")}
+        legacy = self.root / "profiles.json"
+        write_json(legacy, profile_data(scenes))
+        original = legacy.read_bytes()
+        self.assertEqual(load(self.path), scenes)
+        self.assertFalse(self.path.exists())
+        with (patch("andrewsha_light.core.storage.write_json", side_effect=OSError("disk full")),
+              self.assertRaises(OSError)):
+            load(self.path, migrate=True)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(legacy.read_bytes(), original)
+        load(self.path, migrate=True)
+        self.assertFalse(legacy.exists())
+        self.assertEqual(next((self.root / "backups").glob("*.json")).read_bytes(), original)
+        self.assertEqual(list(load(self.path).items()), list(scenes.items()))
+        self.assertTrue((self.path / "Ночной.json").exists())
+        self.assertFalse((self.root / "x.json").exists())
+        self.assertEqual(len(list(self.path.glob("*.json"))), len(scenes))
+        imported = Library({}, self.settings, [])
+        imported.import_profiles(self.path / "main.json")
+        self.assertEqual(imported.scenes, {"main": scenes["main"]})
+
+    def test_saving_one_profile_keeps_other_files_and_detects_external_change(self):
+        save(self.path, self.scenes)
+        updated = {**self.scenes, "main": Scene.solid("#abba00")}
+        with patch("andrewsha_light.core.storage.write_json", wraps=write_json) as write:
+            save(self.path, updated, self.scenes)
+        self.assertEqual([call.args[0].name for call in write.call_args_list], ["main.json"])
+        with self.assertRaises(ValueError):
+            save(self.path, {"Игры": self.scenes["Игры"]}, self.scenes)
+        self.assertEqual(load(self.path), updated)
+
+    def test_backup_restore_and_non_destructive_import(self):
+        save(self.path, self.scenes)
+        export = self.root / "export.json"
+        write_json(export, profile_data(self.scenes))
+        self.library.import_profiles(export)
+        self.assertEqual(set(self.library.scenes), {"main", "Игры", "main (2)", "Игры (2)"})
+        self.library.settings.output.devices["memory"] = False
+        self.library.settings.output.fps.update(case=10, monitor=120)
+        self.library.settings.lengths["argb1"] = 48
+        backup = self.root / "backup.json"
+        self.library.backup(backup)
+        target = Library(self.scenes, self.settings, [])
+        previous = Library(self.scenes, self.settings, [])
+        target.restore(backup)
+        target.commit(self.root, previous)
+        self.assertEqual(load(self.path), self.library.scenes)
+        self.assertEqual(Settings.load(self.root / "automation.json", load(self.path)), self.library.settings)
+        self.assertEqual(json.loads((self.root / "recent-colors.json").read_text()), ["#123456"])
+        target.restore(next((self.root / "backups").glob("*.json")))
+        self.assertEqual(target.scenes, self.scenes)
+        self.assertEqual(target.settings, self.settings)
+        self.assertEqual(target.recent, [])
+
+    def test_restore_rollback_on_write_error(self):
+        save(self.path, self.scenes)
+        self.library.recent.clear()
+        self.library.scenes.pop("Игры")
+        previous = Library(self.scenes, self.settings, ["#123456"])
+
+        def fail_on_history(path, data):
+            if path.name == "recent-colors.json":
+                raise OSError("disk full")
+            write_json(path, data)
+
+        with (patch("andrewsha_light.core.storage.write_json", side_effect=fail_on_history),
+              self.assertRaises(OSError)):
+            self.library.commit(self.root, previous)
+        self.assertFalse((self.root / "automation.json").exists())
+        self.assertEqual(load(self.path), self.scenes)
+
+    def test_power_and_disabled_devices_survive_restart(self):
+        engine = Engine(self.boot, self.outputs)
+        options = OutputOptions(off_sleep=False, restore=False, repeat_seconds=0)
+        options.fps.update(keyboard=10, case=5, memory=30, monitor=120)
+        options.devices["keyboard"] = False
+        frame = vars(self.scenes["main"])
+        engine.request({"op": "profile", "scene": frame, "base": frame, "output": asdict(options)})
+        engine = Engine(self.boot, self.outputs)
+        self.assertEqual(engine.options, options)
+        engine.suspend()
+        self.assertEqual(self.outputs["case"].call_count, 1)
+        engine.resume()
+        self.assertIsNone(engine.reapply_at)
+        with self.assertRaises(RuntimeError):
+            engine.request({"op": "device", "scene": frame, "device": "keyboard"})
+        with self.assertRaises(RuntimeError):
+            engine.request({"op": "device", "device": "keyboard", "test_fps": 60})
+        engine.suspend(shutdown=True)
+        self.outputs["keyboard"].assert_not_called()
+        self.outputs["case"].assert_called_with(Scene.solid("#000000"))
+
+    def test_retired_fps_migrates_only_from_disk(self):
+        legacy = {"keyboard_fps": 90}
+        settings = Settings.parse({"output": legacy}, self.scenes)
+        self.assertEqual(settings.output.fps, {"keyboard": 60, "case": 30, "memory": 15, "monitor": 60})
+        self.assertEqual(OutputOptions.from_saved(keyboard_fps=120).fps["keyboard"], 120)
+        frame = vars(self.scenes["main"])
+        write_json(self.boot, {**frame, "output": legacy})
+        engine = Engine(self.boot, self.outputs)
+        self.assertEqual(engine.options, settings.output)
+        with self.assertRaises(ValueError):
+            engine.request({"op": "profile", "scene": frame, "base": frame,
+                            "output": {"fps": {**engine.options.fps, "keyboard": 90}}})
+
+    @patch("andrewsha_light.core.engine.monotonic")
+    def test_device_rates_survive_temporary_override(self, clock):
+        clock.return_value = 0
+        engine = Engine(None, self.outputs)
+        scene = self.scenes["main"]
+        scene.effects.update(dict.fromkeys(DEVICE_ZONES, "scanner"))
+        rates = {"keyboard": 10, "case": 60, "memory": 5, "monitor": 30}
+        engine.request({"op": "profile", "scene": vars(scene), "base": vars(scene),
+                        "output": {"fps": rates, "repeat_seconds": 0}})
+        for i in range(1, 121):
+            clock.return_value = i / 120 + 0.00001
+            engine.tick()
+        self.assertEqual(engine.request({"op": "status"})["sent_fps"], rates)
+        engine.request({"op": "device", "device": "all", "test_fps": 120})
+        self.assertAlmostEqual(engine.tick(), 1 / 120)
+        engine.request({"op": "device", "device": "all", "test_fps": 0})
+        for device, rate in rates.items():
+            self.assertAlmostEqual(engine.next_frame[device] - clock.return_value, 1 / rate)
+
+    @patch("andrewsha_light.core.engine.monotonic")
+    def test_timed_fps_comparison_restores_applied_scene_not_boot(self, clock):
+        clock.return_value = 0
+        engine = Engine(None, self.outputs)
+        current = self.scenes["Игры"]
+        engine.request({"op": "device", "device": "keyboard", "scene": vars(current)})
+        trial = {"op": "device", "device": "keyboard"}
+        for bad in (True, 0.0, -1, 90, 10000):
+            with self.assertRaises(ValueError):
+                engine.request(dict(trial, test_fps=bad))
+        engine.request(dict(trial, test_fps=120))
+        for i in range(1, 121):
+            clock.return_value = i / 120 + 0.00001
+            engine.tick()
+        status = engine.request({"op": "status"})
+        self.assertEqual(status["keyboard_sent_fps"], 120)
+        self.assertEqual(status["output"]["fps"]["keyboard"], 15)
+        for fps in (5, 10, 15, 30, 60):
+            engine.request(dict(trial, test_fps=fps))
+            self.assertAlmostEqual(engine.tick(), 1 / fps)
+        clock.return_value = 11.1
+        self.assertIsNone(engine.tick())
+        self.assertIsNone(engine.request({"op": "status"})["keyboard_sent_fps"])
+        self.assertEqual(self.outputs["keyboard"].call_args.args[0].rgb("keys"), current.rgb("keys"))
+        for name in ("case", "memory", "monitor"):
+            self.outputs[name].assert_not_called()
+
+    @patch("andrewsha_light.ui.settings_ui.request")
+    def test_fps_comparison_switch_and_cancel(self, request):
+        engine = Engine(None, self.outputs)
+        request.side_effect = engine.request
+        editor = Editor(self.path, self.scenes)
+        self.addCleanup(editor.deleteLater)
+        rules = RulesPage(editor, self.library.settings, [])
+        dialog = SettingsDialog(editor, self.library, rules, None)
+        dialog.nav.setCurrentRow(3)
+        dialog.test_buttons["keyboard"].click()
+        self.assertEqual(engine.test_fps, 120)
+        dialog.trial_rate.setCurrentIndex(dialog.trial_rate.findData(5))
+        dialog.trial_rate.activated.emit(dialog.trial_rate.currentIndex())
+        self.assertEqual(engine.test_fps, 5)
+        dialog.test_buttons["memory"].click()
+        self.assertEqual(engine.test_devices, {"memory"})
+        self.assertNotIn("keyboard", engine.next_frame)
+        dialog.stop_test()
+        dialog.all_button.click()
+        self.assertEqual(engine.test_devices, set(DEVICE_ZONES))
+        dialog.reject()
+        self.assertFalse(dialog.status_timer.isActive())
+        self.assertIsNone(engine.test_fps)
+        self.assertEqual(self.library.settings.output.fps["keyboard"], 15)
+        self.assertNotIn("keyboard", engine.next_frame)
+
+    @patch("andrewsha_light.core.engine.monotonic")
+    def test_all_fps_preserves_disabled_device_lengths_logo_and_scene(self, clock):
+        clock.return_value = 0
+        engine = Engine(None, self.outputs)
+        engine.options.devices["keyboard"] = False
+        scene = self.scenes["main"].for_output({"argb1": 40})
+        scene.brightness["monitor"] = 55
+        scene.effects["monitor"] = "rainbow"
+        engine.request({"op": "profile", "scene": vars(scene)})
+        engine.request({"op": "device", "device": "all", "test_fps": 120})
+        self.assertEqual(engine.test_devices, {"case", "memory", "monitor"})
+        self.assertEqual(len(self.outputs["case"].call_args.args[0].colors["argb1"]), 40)
+        self.assertEqual(self.outputs["monitor"].call_args.args[0].rgb("logo"), scene.rgb("logo"))
+        for i in range(1, 121):
+            clock.return_value = i / 120 + 0.00001
+            engine.tick()
+        clock.return_value = 10.01
+        self.assertIsNone(engine.tick())
+        self.assertEqual(engine.request({"op": "status"})["last_test"],
+                         {"case": 120, "memory": 120, "monitor": 120})
+        self.outputs["keyboard"].assert_not_called()
+        for key in ("case", "memory", "monitor"):
+            self.outputs[key].assert_called_with(scene)
+
+    def test_comparison_failure_retries_real_scene_only(self):
+        engine = Engine(None, self.outputs)
+        self.outputs["memory"].side_effect = OSError("offline")
+        with self.assertLogs(level="ERROR"):
+            reply = engine.request({"op": "device", "device": "all", "test_fps": 120})
+        self.assertEqual(reply["errors"], {"memory": "offline"})
+        self.assertNotIn("memory", engine.test_devices)
+        self.outputs["memory"].side_effect = None
+        engine.retry["memory"] = (0, 1)
+        engine.tick()
+        self.outputs["memory"].assert_called_with(engine.scene)
+        engine.suspend()
+        self.assertFalse(engine.test_devices)
+        self.assertIsNone(engine.test_until)
+
+    def test_invalid_service_options_cannot_change_boot_or_write(self):
+        engine = Engine(self.boot, self.outputs)
+        frame = vars(self.scenes["Игры"])
+        before = self.boot.read_bytes()
+        with self.assertRaises(ValueError):
+            engine.request({"op": "profile", "scene": frame, "base": frame, "output": {"repeat_seconds": -1}})
+        self.assertEqual(self.boot.read_bytes(), before)
+        self.assertEqual(engine.scene, self.scenes["main"])
+        for output in self.outputs.values():
+            output.assert_not_called()
+
+    def test_long_strip_last_page_and_shortening(self):
+        editor = Editor(self.path, self.scenes)
+        self.addCleanup(editor.deleteLater)
+        editor.open_page(1)
+        lengths = {"argb1": 49, "argb2": 240, "argb3": 8}
+        editor.set_lengths(lengths)
+        zone = editor.zone_buttons["argb1"]
+        zone.resize(960, 48)
+        zone.next.click()
+        zone.next.click()
+        QTest.mouseClick(zone, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                         zone.pixel_rect(48).center().toPoint())
+        editor.paint_color("#fff123")
+        editor.set_lengths({**lengths, "argb1": 5})
+        editor.paint_color("#444444")
+        editor.store()
+        saved = load(self.path)["main"]
+        self.assertEqual(saved.colors["argb1"][48], "#fff123")
+        self.assertEqual([r[6] for r in case_reports(saved.for_output(editor.lengths))], [1, 5, 240, 8])
+        engine = Engine(self.boot, self.outputs)
+        engine.request({"op": "profile", "scene": vars(saved)})
+        engine.suspend()
+        dark = self.outputs["case"].call_args.args[0]
+        self.assertEqual(len(dark.colors["argb1"]), 49)
+        self.assertEqual(dark.rgb("argb2"), bytes(720))
+
+    @patch("andrewsha_light.ui.settings_ui.shortcut")
+    @patch("andrewsha_light.ui.tray.ForegroundWatcher")
+    @patch("andrewsha_light.ui.tray.QSystemTrayIcon")
+    @patch("andrewsha_light.ui.tray.request", return_value={"errors": {}})
+    def test_dialog_cancel_save_and_live_preview(self, send, tray, watcher, shortcut):
+        shortcut.return_value = self.root / "test.lnk"
+        tray.return_value.icon.return_value = QIcon()
+        editor = Editor(self.path, self.scenes)
+        self.addCleanup(editor.deleteLater)
+        ctrl = Controller(editor)
+        send.reset_mock()
+        for accept in (False, True):
+            lib = Library(editor.scenes, ctrl.settings, editor.recent)
+            rules = RulesPage(editor, lib.settings, [])
+            dialog = SettingsDialog(editor, lib, rules, ctrl.commit)
+            dialog.fields["live"].setChecked(True)
+            self.assertFalse(dialog.idle_minutes.isEnabled())
+            dialog.fields["idle_enabled"].setChecked(True)
+            dialog.idle_minutes.setValue(75)
+            dialog.fields["idle_screen"].setChecked(True)
+            self.assertFalse(dialog.idle_minutes.isEnabled())
+            dialog.fields["idle_screen"].setChecked(False)
+            self.assertTrue(dialog.idle_minutes.isEnabled())
+            dialog.rules.delay.setValue(600)
+            dialog.devices["memory"].setChecked(False)
+            self.assertFalse(dialog.fps["memory"].isEnabled())
+            for device, rate in (("keyboard", 60), ("monitor", 30), ("case", 10)):
+                combo = dialog.fps[device]
+                combo.setCurrentIndex(combo.findData(rate))
+            if not accept:
+                dialog.reject()
+                self.assertFalse(ctrl.settings.live)
+                self.assertFalse(ctrl.path.exists())
+                send.assert_not_called()
+            else:
+                with patch("andrewsha_light.ui.tray.idle_seconds", return_value=0):
+                    dialog.accept()
+                self.addCleanup(ctrl.idle_timer.stop)
+                self.assertEqual(ctrl.settings.idle_minutes, 75)
+        watcher.return_value.timer.setInterval.assert_called_with(600)
+        self.assertFalse(send.call_args.args[0]["output"]["devices"]["memory"])
+        self.assertEqual(send.call_args.args[0]["output"]["fps"],
+                         {"keyboard": 60, "case": 10, "memory": 15, "monitor": 30})
+        self.assertEqual(Settings.load(ctrl.path, editor.scenes), ctrl.settings)
+        send.reset_mock()
+        editor.paint_color("#ffffff")
+        editor.paint_color("#ff0000")
+        ctrl.flush_preview()
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual(send.call_args.args[0]["device"], "keyboard")
+        editor.open_page(2)
+        editor.paint_color("#00ff00")
+        ctrl.flush_preview()
+        self.assertEqual(send.call_count, 1)
+        self.assertFalse(self.path.exists())
