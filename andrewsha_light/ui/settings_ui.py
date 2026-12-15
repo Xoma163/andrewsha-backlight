@@ -37,7 +37,7 @@ if MAC:
     from ..macos.session import shortcut
 else:
     from ..windows.ipc import request
-    from ..windows.startup import installed_editor, shortcut
+    from ..windows.startup import startup_enabled
 
 
 STYLE_SETTINGS = STYLE + """
@@ -210,15 +210,12 @@ class SettingsDialog(QDialog):
                                          else "Запускать редактор при входе в Windows")
         layout.addWidget(self.autostart)
         try:
-            self.old_startup = shortcut().is_file()
+            self.old_startup = shortcut().is_file() if MAC else startup_enabled()
         except OSError as e:
             self.old_startup = False
             self.autostart.setEnabled(False)
             note(layout, str(e))
         self.autostart.setChecked(self.old_startup)
-        if not MAC and not self.old_startup and not installed_editor().is_file():
-            self.autostart.setEnabled(False)
-            note(layout, "Автозапуск доступен после установки редактора в Program Files.")
         hidden = self.check(layout, "start_hidden", "При автозапуске открывать в трее")
         hidden.setEnabled(self.old_startup)
         self.autostart.toggled.connect(hidden.setEnabled)

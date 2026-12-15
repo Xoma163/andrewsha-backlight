@@ -123,7 +123,8 @@ def prepare_install(package):
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--prepare-install":
         prepare_install(Path(sys.argv[2]))
-    else:
+    elif sys.argv[1:] == ["--service"]:
+        # Only the registered service starts the dispatcher. A double-click does nothing.
         servicemanager.Initialize()
         servicemanager.PrepareToHostSingle(LightingService)
         servicemanager.StartServiceCtrlDispatcher()

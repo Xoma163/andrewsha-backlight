@@ -40,4 +40,4 @@ def write_version(role, title, description):
 
 if __name__ == "__main__":
     write_version("editor", EDITOR_TITLE, "Редактирование профилей, настройка устройств и переключение по активному окну.")
-    write_version("controller", CONTROLLER_TITLE, CONTROLLER_DESCRIPTION)
+    write_version("controller-service", CONTROLLER_TITLE, CONTROLLER_DESCRIPTION)

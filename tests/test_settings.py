@@ -24,6 +24,7 @@ from andrewsha_light.platforms import data_dir, windows_local_dir
 from andrewsha_light.ui.app import Editor
 from andrewsha_light.ui.diagnostics import device_status, report
 from andrewsha_light.ui.tray import Controller, RulesPage, SettingsDialog
+from andrewsha_light.windows import startup
 
 
 class SettingsTest(unittest.TestCase):
@@ -52,8 +53,14 @@ class SettingsTest(unittest.TestCase):
             self.assertEqual(data_dir(), project / "user")
         with patch.object(sys, "frozen", True, create=True):
             for package, expected in ((project / "dist", project), (self.root / "portable", self.root / "portable")):
-                with patch.object(sys, "executable", str(package / "andrewsha-light-editor/editor.exe")):
-                    self.assertEqual(data_dir(), expected / "user")
+                for relative in ("andrewsha-light-editor.exe", "andrewsha-light-editor/andrewsha-light-editor.exe"):
+                    with patch.object(sys, "executable", str(package / relative)):
+                        self.assertEqual(data_dir(), expected / "user")
+            renamed = self.root / "andrewsha-light-editor"
+            renamed.mkdir()
+            (renamed / "install-service.bat").touch()
+            with patch.object(sys, "executable", str(renamed / "andrewsha-light-editor.exe")):
+                self.assertEqual(data_dir(), renamed / "user")
 
     def test_installed_editor_uses_user_path_and_refuses_missing_target(self):
         installed = self.root / "Program Files"
@@ -404,12 +411,36 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(len(dark.colors["argb1"]), 49)
         self.assertEqual(dark.rgb("argb2"), bytes(720))
 
-    @patch("andrewsha_light.ui.settings_ui.shortcut")
+    def test_portable_startup_uses_current_exe_and_protects_other_copies(self):
+        exe = self.root / "Мои программы/andrewsha-light-editor.exe"
+        exe.parent.mkdir()
+        exe.touch()
+        path = self.root / "andrewsha-light.lnk"
+        with (patch.object(startup, "shortcut", return_value=path),
+              patch.object(sys, "frozen", True, create=True), patch.object(sys, "executable", str(exe))):
+            self.assertFalse(startup.startup_enabled())
+            startup.set_startup(True)
+            self.assertTrue(startup.startup_enabled())
+            link = startup.Dispatch("WScript.Shell").CreateShortcut(str(path))
+            self.assertEqual(Path(link.TargetPath), exe.resolve())
+            self.assertEqual(Path(link.WorkingDirectory), exe.parent.resolve())
+            self.assertEqual(link.Arguments, "--tray")
+            other = self.root / exe.name
+            other.touch()
+            original = path.read_bytes()
+            with patch.object(sys, "executable", str(other)):
+                for enabled in (False, True):
+                    with self.assertRaises(OSError):
+                        startup.set_startup(enabled)
+            self.assertEqual(path.read_bytes(), original)
+            startup.set_startup(False)
+            self.assertFalse(path.exists())
+
+    @patch("andrewsha_light.ui.settings_ui.startup_enabled", return_value=False)
     @patch("andrewsha_light.ui.tray.ForegroundWatcher")
     @patch("andrewsha_light.ui.tray.QSystemTrayIcon")
     @patch("andrewsha_light.ui.tray.request", return_value={"errors": {}})
-    def test_dialog_cancel_save_and_live_preview(self, send, tray, watcher, shortcut):
-        shortcut.return_value = self.root / "test.lnk"
+    def test_dialog_cancel_save_and_live_preview(self, send, tray, watcher, startup_enabled):
         tray.return_value.icon.return_value = QIcon()
         editor = Editor(self.path, self.scenes)
         self.addCleanup(editor.deleteLater)
@@ -419,6 +450,11 @@ class SettingsTest(unittest.TestCase):
             lib = Library(editor.scenes, ctrl.settings, editor.recent)
             rules = RulesPage(editor, lib.settings, [])
             dialog = SettingsDialog(editor, lib, rules, ctrl.commit)
+            self.assertTrue(dialog.autostart.isEnabled())
+            self.assertFalse(dialog.fields["start_hidden"].isEnabled())
+            dialog.autostart.setChecked(True)
+            self.assertTrue(dialog.fields["start_hidden"].isEnabled())
+            dialog.autostart.setChecked(False)
             dialog.fields["live"].setChecked(True)
             self.assertFalse(dialog.idle_minutes.isEnabled())
             dialog.fields["idle_enabled"].setChecked(True)

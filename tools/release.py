@@ -1,6 +1,5 @@
 """Package a fresh Windows build and a clean macOS installer for local distribution."""
 
-import ast
 import hashlib
 import sys
 import tomllib
@@ -12,40 +11,20 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 from andrewsha_light import __version__
 from andrewsha_light.hardware.memory import MODULE_HASH
 from tools.package_mac import package
+from tools.windows_bundle import DIST, MANIFEST, SERVICE_EXE, package_paths
 
-DIST = Path("dist")
 TAG = f"v{__version__}"
 NAME = f"andrewsha-light-{TAG}"
 
 
 def windows_files():
-    # Read the two build manifests, never recurse into dist/ or package user data.
-    for role in ("controller", "editor"):
-        folder = f"andrewsha-light-{role}"
-        manifest = Path("build") / folder / "COLLECT-00.toc"
-        entries, = ast.literal_eval(manifest.read_text(encoding="utf-8"))
-        for name, _, kind in entries:
-            path = Path(name)
-            if path.anchor or ".." in path.parts:
-                raise ValueError(f"Invalid build path: {name}")
-            if kind == "EXECUTABLE":
-                allowed = name == folder + ".exe"
-            else:
-                allowed = path.suffix.lower() in {".dll", ".pyd", ".qm"} or name in {
-                    "base_library.zip", "SmbusPIIX4.bin", "COPYING",
-                }
-                path = "_internal" / path
-            if not allowed:
-                raise ValueError(f"Unexpected build file: {name}")
-            path = folder / path
-            yield path.as_posix(), DIST / path
-    for name in ("install-service.bat", "uninstall-service.bat", "tools/install.ps1"):
-        yield name, Path(name)
-    for name in ("README.md", "MACOS.md", "THIRD_PARTY.md"):
-        yield name, Path(name)
+    for path in package_paths():
+        yield path.as_posix(), DIST / path
+    notices = "_internal/licenses/"
+    yield notices + "THIRD_PARTY.md", Path("THIRD_PARTY.md")
     for name in ("LGPL-3.0.txt", "expat.txt", "zlib.txt"):
-        yield "licenses/" + name, Path("tools/licenses") / name
-    yield "licenses/Python.txt", Path(sys.base_prefix) / "LICENSE.txt"
+        yield notices + name, Path("tools/licenses") / name
+    yield notices + "Python.txt", Path(sys.base_prefix) / "LICENSE.txt"
     for project, source, target in (
         ("hidapi", "licenses/LICENSE-bsd.txt", "hidapi-BSD.txt"),
         ("hidapi", "licenses/LICENSE-gpl3.txt", "GPL-3.0.txt"),
@@ -57,16 +36,17 @@ def windows_files():
     ):
         dist = distribution(project)
         item = next(f for f in dist.files if f.as_posix().endswith(".dist-info/" + source))
-        yield "licenses/" + target, dist.locate_file(item)
+        yield notices + target, dist.locate_file(item)
 
 
 def windows_zip(target):
     required = {
-        "andrewsha-light-editor/andrewsha-light-editor.exe",
-        "andrewsha-light-editor/_internal/PySide6/translations/qtbase_ru.qm",
-        "andrewsha-light-controller/andrewsha-light-controller.exe",
-        "andrewsha-light-controller/_internal/COPYING",
-        "andrewsha-light-controller/_internal/SmbusPIIX4.bin",
+        "andrewsha-light-editor.exe",
+        "_internal/PySide6/translations/qtbase_ru.qm",
+        SERVICE_EXE.name,
+        "_internal/COPYING",
+        "_internal/SmbusPIIX4.bin",
+        MANIFEST.as_posix(),
     }
     with ZipFile(target, "w") as archive:
         for name, source in windows_files():
