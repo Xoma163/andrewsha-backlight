@@ -41,17 +41,8 @@ uv sync --locked --python 3.11 --managed-python
 python="$work/venv/bin/python"
 "$python" -m unittest discover -s tests -p 'test_mac.py'
 echo "Собираю приложение…"
-"$python" -m andrewsha_light.ui.branding "$work/app.icns"
-"$python" -m PyInstaller --noconfirm --clean --onedir --windowed --noupx \
-    --name andrewsha-light --icon "$work/app.icns" --osx-bundle-identifier local.andrewsha.light \
-    --specpath "$work" --workpath "$work/build" --distpath "$work/dist" --paths "$PWD" \
-    --collect-submodules objc --collect-submodules Foundation --collect-submodules AppKit \
-    --exclude-module andrewsha_light.hardware.memory --exclude-module andrewsha_light.windows \
-    --log-level WARN andrewsha_light/__main__.py
+bash tools/build-mac.sh "$python" "$work"
 bundle="$work/dist/andrewsha-light.app"
-codesign --force --deep --sign - "$bundle"
-codesign --verify --deep --strict "$bundle"
-"$bundle/Contents/MacOS/andrewsha-light" --check-install
 mkdir -p "$HOME/Applications"
 "$python" -m tools.mac_seed
 if [[ -e "$app" ]]; then

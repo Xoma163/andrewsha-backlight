@@ -32,31 +32,28 @@ class ReleaseTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             updates.prepare(8, self.root)
 
-    def download(self, extra=None, mac=False, tag="build-10", corrupt=False):
-        prefix = "andrewsha-light-mac/" if mac else "andrewsha-light/"
+    def download(self, extra=None, tag="build-10", corrupt=False):
+        prefix = "andrewsha-light/"
         data = BytesIO()
         with ZipFile(data, "w") as archive:
-            for name in (updates.MAC_FILES if mac else updates.WINDOWS_FILES):
+            for name in updates.WINDOWS_FILES:
                 archive.writestr(prefix + name, b"test")
             if extra:
                 archive.writestr(prefix + extra, b"unexpected")
         content = data.getvalue()
-        platform = "macos" if mac else "windows-x64"
-        sums = f"# {tag}\n{hashlib.sha256(content).hexdigest()}  andrewsha-light-build-10-{platform}.zip\n"
-        with (patch.object(updates, "MAC", mac),
-              patch.object(updates, "_read", side_effect=[sums.encode(), content + b"!" if corrupt else content])):
+        sums = f"# {tag}\n{hashlib.sha256(content).hexdigest()}  andrewsha-light-build-10-windows-x64.zip\n"
+        with patch.object(updates, "_read", side_effect=[sums.encode(), content + b"!" if corrupt else content]):
             return updates.prepare(10, self.root)
 
     def test_download_checks_integrity_and_limits_extraction(self):
         for kwargs in ({"tag": "build-11"}, {"corrupt": True}, {"extra": "user/automation.json"},
                        {"extra": "_internal/../../outside"}, {"extra": "_internal/CON.txt"},
-                       {"extra": "_internal/PYTHON311.dll"}, {"mac": True, "extra": "my-profiles.json"}):
+                       {"extra": "_internal/PYTHON311.dll"}, {"extra": "my-profiles.json"}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 self.download(**kwargs)
         self.assertEqual(list(self.root.iterdir()), [])
-        for mac in (False, True):
-            with self.download(mac=mac) as directory:
-                self.assertTrue((Path(directory) / "new" / ("uv.lock" if mac else updates.EDITOR)).is_file())
+        with self.download() as directory:
+            self.assertTrue((Path(directory) / "new" / updates.EDITOR).is_file())
 
     def test_handoff_failure_preserves_editor(self):
         editor = self.root / updates.EDITOR

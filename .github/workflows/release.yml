@@ -11,12 +11,13 @@ on:
       - '*.bat'
       - 'pyproject.toml'
       - 'uv.lock'
+      - '.github/workflows/release.yml'
 
 permissions:
   contents: read
 
 jobs:
-  package:
+  windows:
     if: github.ref == 'refs/heads/master'
     runs-on: windows-2022
     timeout-minutes: 25
@@ -65,13 +66,60 @@ jobs:
           if ($check.ExitCode) { exit $check.ExitCode }
       - uses: actions/upload-artifact@v4
         with:
-          name: distributions
+          name: windows
           path: dist/release/build-${{ github.run_number }}/
+          if-no-files-found: error
+
+  macos:
+    if: github.ref == 'refs/heads/master'
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      UV_LINK_MODE: copy
+      SSL_CERT_FILE: /etc/ssl/cert.pem
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.9'
+      - name: Test and build universal application
+        run: |
+          set -euo pipefail
+          python -m pip install uv==0.10.0
+          uv sync --frozen --python "$(command -v python)"
+          printf 'REPOSITORY = "%s"\nBUILD = %s\n' "$GITHUB_REPOSITORY" "$GITHUB_RUN_NUMBER" > andrewsha_light/release_info.py
+          .venv/bin/python -m unittest discover -s tests -p 'test_mac*.py'
+          bash tools/build-mac.sh "$PWD/.venv/bin/python" "$RUNNER_TEMP" universal2
+      - name: Verify both architectures and exercise upgrade and rollback
+        run: |
+          set -euo pipefail
+          app=andrewsha-light.app
+          zip=andrewsha-light-macos-universal.zip
+          mkdir release
+          ditto -c -k --norsrc --keepParent "$RUNNER_TEMP/dist/$app" "release/$zip"
+          ditto -x -k "release/$zip" "$RUNNER_TEMP/extracted"
+          extracted="$RUNNER_TEMP/extracted/$app"
+          codesign --verify --deep --strict "$extracted"
+          exe="$extracted/Contents/MacOS/andrewsha-light"
+          lipo "$exe" -verify_arch arm64 x86_64
+          for cpu in arm64 x86_64; do
+            arch "-$cpu" "$exe" --check-update "$GITHUB_RUN_NUMBER"
+            arch "-$cpu" "$exe" --check-install
+          done
+          .venv/bin/python -m tools.mac_release bridge release
+          .venv/bin/python -m tools.test_mac_upgrade release "$extracted"
+          (cd release && shasum -a 256 *.zip > macos.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: release/
           if-no-files-found: error
 
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-    needs: package
+    needs: [windows, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -79,7 +127,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: distributions
+          merge-multiple: true
       - name: Publish only complete releases, in increasing build order
         env:
           GH_TOKEN: ${{ github.token }}
@@ -87,7 +135,12 @@ jobs:
         run: |
           set -euo pipefail
           tag="build-$GITHUB_RUN_NUMBER"
-          files=("andrewsha-light-$tag-windows-x64.zip" "andrewsha-light-$tag-macos.zip" SHA256SUMS.txt)
+          files=("andrewsha-light-$tag-windows-x64.zip" andrewsha-light-macos-universal.zip "andrewsha-light-$tag-macos.zip")
+          cat macos.sha256 >> SHA256SUMS.txt
+          for file in "${files[@]}"; do
+            test -s "$file"
+            grep -Fq "  $file" SHA256SUMS.txt
+          done
           sha256sum --check SHA256SUMS.txt
           latest=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName --jq '.[].tagName' |
             sed -n 's/^build-\([0-9]*\)$/\1/p' | sort -nr | head -1)
@@ -95,7 +148,8 @@ jobs:
           if draft=$(gh release view "$tag" --json isDraft --jq '.isDraft'); then
             test "$draft" = true
           else
-            gh release create "$tag" --draft --target "$GITHUB_SHA" --title "andrewsha-backlight · $tag" --generate-notes
+            gh release create "$tag" --draft --target "$GITHUB_SHA" --title "andrewsha-backlight · $tag" --generate-notes \
+              --notes 'Mac (Apple Silicon и Intel): скачай **andrewsha-light-macos-universal.zip** и перенеси приложение в «Программы». Архив build-…-macos.zip нужен только для перехода с build-2 через редактор.'
           fi
-          gh release upload "$tag" "${files[@]}" --clobber
+          gh release upload "$tag" "${files[@]}" SHA256SUMS.txt --clobber
           gh release edit "$tag" --draft=false --latest

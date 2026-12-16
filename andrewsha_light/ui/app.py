@@ -41,7 +41,6 @@ from ..core.profiles import (
 )
 from ..core.storage import load_profiles, read_json, save_profiles, write_json
 from ..hardware.devices import MSI, RAZER, apply_scene
-from ..hardware.monitor import Monitor
 from ..platforms import MAC, MAC_DEVICES, data_dir, shortcut_text
 from .clipboard import copy_pixels, paste_pixels
 from .color_dialog import choose_color
@@ -52,6 +51,7 @@ from .keyboard import Keyboard
 
 if not MAC:
     from ..hardware.memory import apply_memory
+    from ..hardware.monitor import Monitor
 
 
 RECENT_LIMIT = 10
@@ -1262,6 +1262,8 @@ class Editor(QWidget):
             self.status.setText(f"Ошибка: {e}")
 
     def apply_monitor(self):
+        if MAC:
+            return
         if self.controller is not None:
             self.controller.send_device("monitor")
             return

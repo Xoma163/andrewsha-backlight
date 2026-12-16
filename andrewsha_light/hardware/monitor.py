@@ -16,9 +16,7 @@ PRESETS = {"cycle": (4, 1100, 900, 0), "rainbow": (9, 400, 400, 16)}
 
 def _check_model():
     if MAC:
-        from ..macos.usb import check_display
-        check_display()
-        return
+        raise OSError("Управление FI32Q доступно только на ПК.")
     # Session 0 has no interactive desktop. Use present PnP nodes, not cached EDIDs.
     ids = ctypes.create_unicode_buffer(8192)
     flags = 0x100 | 0x01  # CM_GETIDLIST_FILTER_PRESENT | CM_GETIDLIST_FILTER_ENUMERATOR

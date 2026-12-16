@@ -13,7 +13,6 @@ from time import perf_counter as monotonic
 from time import sleep
 
 from ..hardware.devices import MSI, RAZER, KeyboardStream, apply_scene
-from ..hardware.monitor import Monitor
 from ..platforms import MAC
 from .automation import FPS_CHOICES, OutputOptions
 from .effects import animate
@@ -23,6 +22,7 @@ OFF = Scene.solid("#000000")
 OUTPUTS = {"keyboard": lambda s: apply_scene(RAZER, s)}
 if not MAC:
     from ..hardware.memory import apply_memory
+    from ..hardware.monitor import Monitor
     OUTPUTS.update(case=lambda s: apply_scene(MSI, s), memory=apply_memory)
 # Animation ticks and pre-suspend blackout only need the color packets.
 FRAME_OUTPUTS = OUTPUTS.copy()
@@ -39,7 +39,7 @@ def decode(data):
 class Engine:
     def __init__(self, path: Path | None, outputs=None):
         self.path = path
-        self.monitor = Monitor()
+        self.monitor = None if MAC else Monitor()
         self.keyboard = KeyboardStream()
         self.sent = {key: deque(maxlen=1250) for key in DEVICE_ZONES}
         self.test_devices = set()
@@ -47,9 +47,11 @@ class Engine:
         self.last_test = {}
         self.test_until = None
         self.test_fps = None
-        self.outputs = outputs or {**OUTPUTS, "monitor": self.monitor.apply}
-        self.frame_outputs = outputs or {**FRAME_OUTPUTS, "monitor": self.monitor.frame,
-                                         "keyboard": self.keyboard.frame}
+        self.outputs = outputs or OUTPUTS.copy()
+        self.frame_outputs = outputs or {**FRAME_OUTPUTS, "keyboard": self.keyboard.frame}
+        if self.monitor is not None and not outputs:
+            self.outputs["monitor"] = self.monitor.apply
+            self.frame_outputs["monitor"] = self.monitor.frame
         self.lock = RLock()
         self.wake = Event()
         self.workers = {}
@@ -267,7 +269,7 @@ class Engine:
                     self.options = options
                     if not options.devices["keyboard"]:
                         self.keyboard_events.clear()
-                    if not options.devices["monitor"]:
+                    if self.monitor is not None and not options.devices["monitor"]:
                         self.monitor.close()
                     for device, enabled in options.devices.items():
                         if not enabled:
@@ -318,7 +320,8 @@ class Engine:
             self.next_frame.clear()
             self._cancel_test()
             self.keyboard.close()
-            self.monitor.close()
+            if self.monitor is not None:
+                self.monitor.close()
             self.keyboard_events.clear()
             self.retry.clear()
             self.reapply_at = None
@@ -380,7 +383,8 @@ class Engine:
                     self._drain(self.pending)
                     self.workers.clear()
                     self.keyboard.close()
-                    self.monitor.close()
+                    if self.monitor is not None:
+                        self.monitor.close()
 
     def _loop(self):
         while True:

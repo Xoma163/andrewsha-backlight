@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 MAC = sys.platform == "darwin"
-MAC_DEVICES = ("keyboard", "monitor")
+MAC_DEVICES = ("keyboard",)
 
 
 def windows_local_dir():

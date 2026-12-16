@@ -12,7 +12,7 @@ from io import BytesIO
 from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 from urllib.error import HTTPError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 from zipfile import ZipFile
 
 from ..platforms import MAC, package_data_dir
@@ -24,8 +24,8 @@ MANIFEST = "tools/controller.sha256"
 WINDOWS_FILES = {EDITOR, SERVICE, MANIFEST, "tools/install.ps1", "tools/update.ps1", "README.md",
                  "install-service.bat", "uninstall-service.bat", "_internal/python311.dll",
                  "_internal/base_library.zip", "_internal/SmbusPIIX4.bin"}
-MAC_FILES = {"tools/install-mac.command", "andrewsha_light/release_info.py", "pyproject.toml", "uv.lock"}
 MAC_APP = Path.home() / "Applications/andrewsha-light.app"
+MAC_ZIP = "andrewsha-light-macos-universal.zip"
 
 
 class ReleaseRedirect(HTTPRedirectHandler):
@@ -38,7 +38,12 @@ class ReleaseRedirect(HTTPRedirectHandler):
 
 def _read(url, limit):
     request = Request(url, headers={"User-Agent": "andrewsha-light"})
-    with build_opener(ReleaseRedirect).open(request, timeout=20) as response:
+    handlers = [ReleaseRedirect]
+    if MAC:
+        import ssl
+        # A bundled Python cannot depend on the build machine's OpenSSL CA directory.
+        handlers.append(HTTPSHandler(context=ssl.create_default_context(cafile="/etc/ssl/cert.pem")))
+    with build_opener(*handlers).open(request, timeout=20) as response:
         content = response.read(limit + 1)
         if len(content) > limit:
             raise ValueError("Превышен размер файла обновления.")
@@ -65,7 +70,10 @@ def installation():
         return None
     exe = Path(sys.executable).resolve()
     if MAC:
-        return MAC_APP if exe == MAC_APP / "Contents/MacOS/andrewsha-light" else None
+        for app in (MAC_APP, Path("/Applications") / MAC_APP.name):
+            if exe == app / "Contents/MacOS/andrewsha-light":
+                return app
+        return None
     root = exe.parent
     if (exe.name == EDITOR and package_data_dir(root) == root / "user"
             and (root / "tools/update.ps1").is_file() and (root / MANIFEST).is_file()
@@ -74,9 +82,9 @@ def installation():
     return None
 
 
-def _extract(archive, stage, mac):
-    prefix = "andrewsha-light-mac/" if mac else "andrewsha-light/"
-    required = MAC_FILES if mac else WINDOWS_FILES
+def _extract(archive, stage):
+    prefix = "andrewsha-light/"
+    required = WINDOWS_FILES
     seen = set()
     size = 0
     for item in archive.infolist():
@@ -89,12 +97,7 @@ def _extract(archive, stage, mac):
                 or stat.S_ISLNK(item.external_attr >> 16) or name.casefold() in seen
                 or len(seen) >= 3000 or size > 512 * 1024**2):
             raise ValueError("Недопустимая запись в архиве обновления.")
-        if mac:
-            allowed = (parts[0] in {"andrewsha_light", "tools", "tests"}
-                       or name in required | {"MACOS.md", "THIRD_PARTY.md"})
-        else:
-            allowed = parts[0] == "_internal" or name in required
-        if not allowed:
+        if parts[0] != "_internal" and name not in required:
             raise ValueError("Лишний файл в архиве обновления.")
         seen.add(name.casefold())
         path = stage / name
@@ -109,20 +112,24 @@ def prepare(build, root):
     if not REPOSITORY or type(build) is not int or build <= BUILD:
         raise ValueError("Неверный номер сборки.")
     tag = f"build-{build}"
-    platform = "macos" if MAC else "windows-x64"
-    name = f"andrewsha-light-{tag}-{platform}.zip"
+    name = MAC_ZIP if MAC else f"andrewsha-light-{tag}-windows-x64.zip"
     base = f"https://github.com/{REPOSITORY}/releases/download/{tag}/"
     lines = _read(base + "SHA256SUMS.txt", 16384).decode("ascii").splitlines()
     if not lines or lines[0] != f"# {tag}":
         raise ValueError("Контрольные суммы от другой сборки.")
-    data = _read(base + name, 150 * 1024**2)
+    data = _read(base + name, (250 if MAC else 150) * 1024**2)
     expected = f"{hashlib.sha256(data).hexdigest()}  {name}"
     if [line for line in lines if line.endswith(" " + name)] != [expected]:
         raise ValueError("Не совпала контрольная сумма SHA-256.")
-    work = TemporaryDirectory(prefix=".light-update-", dir=None if MAC else root)
+    work = TemporaryDirectory(prefix=".light-update-", dir=root.parent if MAC else root)
     try:
         with ZipFile(BytesIO(data)) as archive:
-            _extract(archive, Path(work.name) / "new", MAC)
+            stage = Path(work.name) / "new"
+            if MAC:
+                from ..macos.update import extract_app
+                extract_app(archive, stage, build)
+            else:
+                _extract(archive, stage)
         return work
     except Exception:
         work.cleanup()
@@ -148,18 +155,10 @@ def launch(work, root, build):
 def _start_helper(folder, root, build):
     env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
     if MAC:
-        script = """
-        for i in {1..60}; do kill -0 "$1" 2>/dev/null || break; sleep 1; done
-        if kill -0 "$1" 2>/dev/null; then exit 1; fi
-        cd "$2/new" || exit 1
-        if ! /bin/bash tools/install-mac.command; then
-            /usr/bin/open "$3"
-            /usr/bin/osascript -e 'display alert "Не удалось обновить приложение. Проверь update.log."'
-        fi
-        cd / && rm -rf -- "$2"
-        """
+        helper = folder / "update-mac.sh"
+        shutil.copyfile(root / "Contents/Resources/update-mac.sh", helper)
         with (Path.home() / "Library/Application Support/andrewsha-light/update.log").open("wb") as log:
-            subprocess.Popen(["/bin/bash", "-c", script, "update", str(os.getpid()), str(folder), str(root)],
+            subprocess.Popen(["/bin/bash", str(helper), str(os.getpid()), str(root), str(build)], cwd=folder,
                              stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=env)
     else:
         helper = folder / "update.ps1"

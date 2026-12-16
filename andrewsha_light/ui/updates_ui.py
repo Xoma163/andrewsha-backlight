@@ -31,7 +31,8 @@ class UpdateControls:
             self.action.setEnabled(False)
             self.status.setText("Обновления доступны в сборках из GitHub Releases.")
         elif not self.root:
-            self.status.setText("В тестовой копии доступна только проверка обновлений.")
+            self.status.setText("Для установки обновлений перенеси приложение в /Applications или ~/Applications."
+                                if MAC else "В тестовой копии доступна только проверка обновлений.")
 
     def clean(self):
         dialog = self.dialog
@@ -48,7 +49,7 @@ class UpdateControls:
         if self.build:
             if not self.clean():
                 return
-            message = ("Установщик заново соберёт приложение на Mac." if MAC else
+            message = ("Готовое приложение заменит текущую версию. Профили и настройки сохранятся." if MAC else
                        "Если файлы установленной службы изменились, Windows может запросить права администратора.")
             if QMessageBox.question(self.dialog, "Обновление",
                                     f"Установить сборку {self.build} и перезапустить редактор?\n{message}",

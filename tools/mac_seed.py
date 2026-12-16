@@ -18,7 +18,7 @@ def seed(folder, source):
     scenes = parse_profiles(read_json(source))
     # The packager puts the selected profile first. Only colors and effects travel with it.
     settings = Settings(next(iter(scenes)))
-    settings.output.devices.update(case=False, memory=False)
+    settings.output.devices.update(case=False, memory=False, monitor=False)
     save_profiles(folder / "profiles", scenes, extra={folder / "automation.json": asdict(settings)})
     print(f"Перенесено профилей: {len(scenes)}.")
 

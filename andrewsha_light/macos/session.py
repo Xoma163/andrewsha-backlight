@@ -14,22 +14,21 @@ LABEL = "local.andrewsha.light"
 
 
 def check_install():
-    """Exercise the frozen imports and native bindings without opening either USB device."""
+    """Exercise the frozen imports and native bindings without opening the keyboard."""
     from tempfile import TemporaryDirectory
 
     from ..core.profiles import Scene
     from ..ui.app import Editor
-    from .usb import displays, prepare_hid
+    from .usb import prepare_hid
 
     prepare_hid()
-    displays()
     with TemporaryDirectory() as folder:
         editor = Editor(Path(folder) / "profiles", {"Проверка": Scene.solid("#000000")})
         watcher = ForegroundWatcher(editor)
         try:
             watcher.sample()
             editor.open_page(3)
-            if editor.tabs[3].isHidden() or not editor.tabs[1].isHidden() or not editor.tabs[2].isHidden():
+            if editor.pages.currentIndex() != 0 or [tab.isHidden() for tab in editor.tabs] != [False, True, True, True]:
                 raise RuntimeError("Ошибка выбора устройств macOS.")
         finally:
             watcher.close()
@@ -57,7 +56,7 @@ def set_startup(enabled):
         return
     exe = Path(sys.executable).resolve()
     if not getattr(sys, "frozen", False) or exe.parent.name != "MacOS":
-        raise OSError("Сначала собери и установи приложение .app.")
+        raise OSError("Сначала установи приложение .app.")
     path.parent.mkdir(exist_ok=True, parents=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_bytes(plistlib.dumps({"Label": LABEL, "ProgramArguments": [str(exe), "--tray"],

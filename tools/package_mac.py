@@ -22,10 +22,13 @@ def package(target, profiles=None):
     tmp = target.with_suffix(".tmp")
     with ZipFile(tmp, "w") as archive:
         for name in ("pyproject.toml", "uv.lock", "MACOS.md", "THIRD_PARTY.md", "tools/install-mac.command",
-                     "tools/diagnose-mac.command", "tools/mac_seed.py", "tests/test_mac.py"):
+                     "tools/diagnose-mac.command", "tools/mac_seed.py", "tests/test_mac.py",
+                     "tools/build-mac.sh", "tools/update-mac.sh", "tools/mac_release.py"):
             add(name, Path(name).read_bytes())
+        for path in sorted(Path("tools/licenses").glob("*.txt")):
+            add(path.as_posix(), path.read_bytes())
         for path in sorted(Path("andrewsha_light").rglob("*.py")):
-            if "windows" not in path.parts and path.name != "memory.py":
+            if "windows" not in path.parts and path.name not in {"memory.py", "monitor.py"}:
                 add(path.as_posix(), path.read_bytes())
         if profiles:
             scenes = load_profiles(profiles / "profiles")

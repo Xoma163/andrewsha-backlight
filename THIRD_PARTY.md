@@ -9,4 +9,5 @@
 - [PawnIO.Modules 0.2.12](https://github.com/namazso/PawnIO.Modules/tree/0.2.12) — модуль `SmbusPIIX4.bin` и `COPYING` лежат в `_internal/`. Драйвер устанавливается отдельно.
 - [OpenSSL 3](https://www.openssl.org/) — Apache 2.0, © The OpenSSL Project Authors. См. также уведомления Expat и zlib. Библиотеки среды выполнения Microsoft поставляются на условиях Microsoft.
 
-В архиве macOS находятся исходники приложения и установщик. Он получает зависимости при сборке на Mac, включая [PyObjC](https://github.com/ronaldoussoren/pyobjc) и [uv](https://github.com/astral-sh/uv).
+В macOS-приложении уведомления находятся в `Contents/Resources/licenses/`, библиотеки — в `Contents/Frameworks/`.
+Для системных событий используется [PyObjC](https://github.com/ronaldoussoren/pyobjc) (MIT).

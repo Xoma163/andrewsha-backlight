@@ -1,4 +1,4 @@
-"""Package a fresh Windows build and a clean macOS installer."""
+"""Package a fresh Windows build. The macOS runner supplies the universal application."""
 
 import hashlib
 import sys
@@ -11,7 +11,6 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 from andrewsha_light import __version__
 from andrewsha_light.hardware.memory import MODULE_HASH
 from andrewsha_light.release_info import BUILD
-from tools.package_mac import package
 from tools.windows_bundle import DIST, MANIFEST, SERVICE_EXE, package_paths
 
 TAG = f"build-{BUILD}" if BUILD else f"v{__version__}"
@@ -71,18 +70,14 @@ def main():
         folder = Path(temp) / TAG
         folder.mkdir()
         windows = folder / f"{NAME}-windows-x64.zip"
-        mac = folder / f"{NAME}-macos.zip"
         windows_zip(windows)
-        package(mac)
-        checksums = [f"# {TAG}\n"] if BUILD else []
-        for path in (windows, mac):
-            with ZipFile(path) as archive:
-                if archive.testzip() or len(set(archive.namelist())) != len(archive.namelist()):
-                    raise ValueError(f"Invalid ZIP: {path.name}")
-            with path.open("rb") as stream:
-                digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            checksums.append(f"{digest}  {path.name}\n")
-        (folder / "SHA256SUMS.txt").write_text("".join(checksums), encoding="ascii", newline="\n")
+        with ZipFile(windows) as archive:
+            if archive.testzip() or len(set(archive.namelist())) != len(archive.namelist()):
+                raise ValueError(f"Invalid ZIP: {windows.name}")
+        with windows.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        (folder / "SHA256SUMS.txt").write_text(f"# {TAG}\n{digest}  {windows.name}\n",
+                                              encoding="ascii", newline="\n")
         folder.rename(release)
     print(release)
 

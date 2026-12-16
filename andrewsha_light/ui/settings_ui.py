@@ -110,7 +110,7 @@ def number_row(layout, title, minimum, maximum, suffix=""):
     minus = button("−", field.stepDown)
     plus = button("+", field.stepUp)
     for control, action in ((minus, "Уменьшить"), (plus, "Увеличить")):
-        control.clicked.connect(field.lineEdit().deselect)
+        control.clicked.connect(lambda: field.lineEdit().deselect())
         control.setFixedSize(32, 32)
         control.setStyleSheet("padding:0;font-size:18px")
         control.setAccessibleName(f"{action}: {title}")
@@ -317,6 +317,7 @@ class SettingsDialog(QDialog):
         self.trial_rate.setToolTip("Только для теста. Не меняет частоты устройств.")
         line.addWidget(self.trial_rate)
         self.all_button = button("Тест всех", lambda: self.toggle_test("all"))
+        self.all_button.setVisible(not MAC)
         self.all_button.setFixedWidth(118)
         line.addWidget(self.all_button)
         self.status_timer = QTimer(self)
@@ -325,8 +326,7 @@ class SettingsDialog(QDialog):
         self.finished.connect(self.stop_test)
         self.finished.connect(self.status_timer.stop)
         if MAC:
-            note(layout, "Для FI32Q подключи к Mac и изображение, и USB. При использовании KVM "
-                         "переключи оба устройства на Mac. При ошибке наведи курсор на статус.")
+            note(layout, "Переключи USB клавиатуры на Mac. При ошибке наведи курсор на статус.")
         else:
             layout.addWidget(label("Количество адресуемых светодиодов", "tag"))
             for zone in JARGB:

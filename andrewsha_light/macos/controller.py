@@ -9,14 +9,15 @@ from time import perf_counter as monotonic
 
 from ..core.engine import Engine
 from ..hardware.devices import RAZER
-from ..hardware.monitor import FI32Q
+
+_UNSCANNED = object()
 
 
 class MacController:
     def __init__(self):
         self.engine = Engine(None)
         self.commands = Queue()
-        self.paths = {}
+        self.keyboard_path = _UNSCANNED
         self.thread = Thread(target=self._run, name="lighting-usb", daemon=True)
 
     def start(self):
@@ -47,34 +48,20 @@ class MacController:
         self.commands.put(None)
         self.thread.join(timeout=3)
 
-    def _scan(self, now):
+    def _scan(self):
         # A KVM can remove and reattach the same model between two scans.
         # The HID registry path then changes even when VID/PID stay the same.
         engine = self.engine
-        for name, endpoint in (("keyboard", RAZER), ("monitor", FI32Q)):
-            if not engine.options.devices[name]:
-                self.paths.pop(name, None)
-                continue
-            try:
-                path = endpoint.locate()
-            except OSError:
-                path = None
-            previous = self.paths.get(name, path)
-            self.paths[name] = path
-            if previous == path:
-                continue
-            if name == "keyboard":
-                engine.keyboard_event(path is not None)
-            else:
-                engine.monitor.close()
-                engine.drop_test_device(name)
-                engine.next_frame.pop(name, None)
-                engine.connected.discard(name)
-                if path is None:
-                    engine.retry.pop(name, None)
-                    engine.errors[name] = "USB монитора отключён"
-                else:
-                    engine.retry[name] = (now + 0.35, 0.5)
+        if not engine.options.devices["keyboard"]:
+            self.keyboard_path = _UNSCANNED
+            return
+        try:
+            path = RAZER.locate()
+        except OSError:
+            path = None
+        if self.keyboard_path is not _UNSCANNED and self.keyboard_path != path:
+            engine.keyboard_event(path is not None)
+        self.keyboard_path = path
 
     def _run(self):
         engine = self.engine
@@ -86,7 +73,7 @@ class MacController:
                 if configured and not engine.sleeping and not engine.stopping:
                     now = monotonic()
                     if now >= scan_at:
-                        self._scan(now)
+                        self._scan()
                         scan_at = now + 1
                     delay = engine.tick()
                     timeout = max(0.005, scan_at - monotonic())
@@ -111,7 +98,6 @@ class MacController:
             logging.exception("macOS USB worker failed")
         finally:
             engine.keyboard.close()
-            engine.monitor.close()
 
 
 def request(message):

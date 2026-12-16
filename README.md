@@ -3,13 +3,13 @@
 Личный редактор RGB-подсветки для моего ПК и MacBook. Работает без OpenRGB, Razer Synapse и RGB Fusion.
 Код рассчитан на конкретное железо:
 
-- **ПК и MacBook:** Razer BlackWidow V4 и AORUS FI32Q.
-- **Только ПК:** MSI MAG X870 TOMAHAWK WIFI и G.Skill DDR5 (2 × 48 ГБ).
+- **ПК и MacBook:** Razer BlackWidow V4.
+- **Только ПК:** AORUS FI32Q, MSI MAG X870 TOMAHAWK WIFI и G.Skill DDR5 (2 × 48 ГБ).
 
 ## Запуск
 
 - **[Windows x64](tools/README.windows.md):** распакуй ZIP, запусти `install-service.bat`, затем `andrewsha-light-editor.exe`. Для ОЗУ нужен [PawnIO](https://pawnio.eu/).
-- **[macOS 14+](MACOS.md):** в распакованной папке выполни `bash tools/install-mac.command` без `sudo`.
+- **[macOS 14+](MACOS.md):** распакуй [ZIP для Apple Silicon и Intel](https://github.com/Xoma163/andrewsha-backlight/releases/latest/download/andrewsha-light-macos-universal.zip), перенеси `andrewsha-light.app` в «Программы» и открой.
 
 Выдели светодиоды, выбери цвет или эффект и нажми **Применить**. Для автопрофилей оставь редактор в трее или строке меню.
 
