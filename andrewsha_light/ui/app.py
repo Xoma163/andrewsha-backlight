@@ -1211,21 +1211,25 @@ class Editor(QWidget):
         if settings.default == old:
             settings.default = new_name or ("main" if "main" in updated else next(iter(updated)))
         affected = [exe for exe, profile in settings.rules.items() if profile == old]
+        heroes = [hero for hero, profile in settings.dota.heroes.items() if profile == old]
         if new_name is None:
             msg = f"Удалить профиль «{old}»? Откроется «{settings.default}»."
             if affected:
                 msg += f"\nБудут удалены привязки приложений: {len(affected)}."
+            if heroes:
+                msg += f"\nБудут удалены привязки героев Dota 2: {len(heroes)}."
             if self.dirty:
                 msg += "\nНесохранённые изменения будут потеряны."
             if QMessageBox.question(self, "Удаление профиля", msg,
                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                     QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                 return
-        for exe in affected:
-            if new_name is None:
-                del settings.rules[exe]
-            else:
-                settings.rules[exe] = new_name
+        for mapping, keys in ((settings.rules, affected), (settings.dota.heroes, heroes)):
+            for key in keys:
+                if new_name is None:
+                    del mapping[key]
+                else:
+                    mapping[key] = new_name
         try:
             save_profiles(self.path, updated, self.scenes, extra={path: asdict(settings)})
         except (OSError, ValueError) as e:

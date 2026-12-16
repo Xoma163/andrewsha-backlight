@@ -16,6 +16,7 @@ SUPPORT = {
     Path("install-service.bat"): Path("install-service.bat"),
     Path("uninstall-service.bat"): Path("uninstall-service.bat"),
     Path("tools/install.ps1"): Path("tools/install.ps1"),
+    Path("tools/update.ps1"): Path("tools/update.ps1"),
     Path("README.md"): Path("tools/README.windows.md"),
 }
 

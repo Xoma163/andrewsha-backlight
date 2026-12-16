@@ -3,6 +3,7 @@
 from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path, PureWindowsPath
+from time import monotonic
 
 from PySide6.QtCore import QObject, QRect, Qt, QTimer
 from PySide6.QtWidgets import (
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
 
 from .. import EDITOR_TITLE
 from ..core.automation import Settings, exe_name
+from ..core.dota import STALE_SECONDS, overlay
 from ..core.library import Library
 from ..core.profiles import DEVICE_ZONES, Scene, profile_names
 from ..core.storage import read_json, write_json
@@ -33,6 +35,8 @@ if MAC:
     from ..macos.power import ScreenWatcher, idle_seconds
     from ..macos.session import ForegroundWatcher, foreground, set_startup
 else:
+    from ..windows.dota_gsi import PORT, Receiver
+    from ..windows.dota_heroes import HERO_NAMES
     from ..windows.focus import ForegroundWatcher, foreground
     from ..windows.ipc import request
     from ..windows.power import ScreenWatcher, idle_seconds
@@ -197,6 +201,13 @@ class Controller(QObject):
         self.process = ""
         self.current = False
         self.applied = None
+        self.dota = None
+        self.dota_error = ""
+        self.dota_frame = None
+        self.dota_retry = 0
+        self.dota_timer = QTimer(self)
+        self.dota_timer.setInterval(100)
+        self.dota_timer.timeout.connect(self.update_dota)
         self.idle = self.sent_idle = None
         self.screen = None
         self.idle_timer = QTimer(self)
@@ -240,6 +251,7 @@ class Controller(QObject):
             self.apply_policy()
 
     def apply_preferences(self):
+        self.configure_dota()
         self.watcher.timer.setInterval(self.settings.delay_ms)
         self.editor.hide_on_close = self.settings.close_to_tray and QSystemTrayIcon.isSystemTrayAvailable()
         QApplication.instance().setQuitOnLastWindowClosed(False)
@@ -258,6 +270,64 @@ class Controller(QObject):
                     return
             self.idle = self.idle_target()
             self.idle_timer.start(500)
+
+    def configure_dota(self):
+        self.dota_error = ""
+        if MAC or not self.settings.dota.enabled:
+            if self.dota:
+                self.dota.close()
+                self.dota = None
+        elif not self.dota:
+            try:
+                self.dota = Receiver(self.path.parent)
+            except FileNotFoundError:
+                self.dota_error = "Сначала подключи Dota 2, затем сохрани настройки."
+            except ValueError:
+                self.dota_error = "Проверь ключ Dota 2 в папке данных."
+            except OSError:
+                self.dota_error = f"Проверь доступ к ключу и порту 127.0.0.1:{PORT}."
+
+    def dota_status(self):
+        if not self.dota:
+            return self.dota_error or "Приём данных выключен."
+        sample = self.dota.latest
+        if not sample:
+            return "Ожидаю данные от Dota 2."
+        if monotonic() - sample[0] >= STALE_SECONDS:
+            return "Нет свежих данных от Dota 2."
+        if not sample[1]:
+            return "Связь есть. Меню, наблюдение или повтор."
+        hero = sample[1].hero
+        state = "профиль назначен" if hero in self.settings.dota.heroes else "без профиля"
+        return f"Связь есть. {HERO_NAMES.get(hero, hero)} · {state}."
+
+    def update_dota(self):
+        """Only replace the keyboard. Keep the last ordinary device edits for restoration."""
+        active = (self.dota is not None and self.process.casefold() == "dota2.exe"
+                  and self.settings.enabled and self.settings.output.devices["keyboard"]
+                  and self.idle is None and self.sent_idle is None)
+        if active or self.dota_frame is not None:
+            if not self.dota_timer.isActive():
+                self.dota_timer.start()
+        else:
+            self.dota_timer.stop()
+            return
+        if self.applied is None or self.retry.isActive() or monotonic() < self.dota_retry:
+            return
+        match = self.dota.match() if active else None
+        opts = self.settings.dota
+        profile = self.editor.scenes.get(opts.heroes.get(match.hero)) if match else None
+        frame = overlay(profile, match, opts.keys) if profile else None
+        if frame == self.dota_frame:
+            return
+        try:
+            reply = request({"op": "device", "device": "keyboard", "scene": vars(frame or self.applied)})
+        except (RuntimeError, ValueError, OSError):
+            self.dota_retry = monotonic() + 2
+            return
+        self.dota_frame = frame
+        if reply["errors"]:
+            self.dota_retry = monotonic() + 2
 
     def idle_target(self):
         if not self.settings.enabled or not self.settings.idle_enabled:
@@ -374,6 +444,7 @@ class Controller(QObject):
         name = self.settings.resolve(self.process)
         same = self.current == name and not force and not self.sync_base
         if same and self.idle == self.sent_idle:
+            self.update_dota()
             return
         if not same:
             self.live_timer.stop()
@@ -403,8 +474,11 @@ class Controller(QObject):
         self.sync_base = False
         self.current = name
         self.sent_idle = self.idle
+        self.dota_frame = None
+        self.dota_retry = 0
         if not same:
             self.applied = deepcopy(scene)
+        self.update_dota()
         title = name or "Выключено"
         if self.idle:
             title = "Клавиатура погашена" if self.idle == "keyboard" else "Бездействие"
@@ -427,6 +501,8 @@ class Controller(QObject):
                 return
         scene = self.editor.scene.for_output(self.settings.lengths)
         if self.transmit({"op": "device", "device": device, "scene": vars(scene)}) and self.applied:
+            if device == "keyboard":
+                self.dota_frame = None
             for zone in DEVICE_ZONES[device]:
                 self.applied.colors[zone] = scene.colors[zone].copy()
             for field in ("brightness", "effects", "masks", "gradients"):
@@ -543,5 +619,10 @@ class Controller(QObject):
         self.watcher.close()
         self.tray.hide()
         self.process = ""
-        if self.sent_idle or self.current and self.current != self.settings.default:
+        if self.dota:
+            self.dota.close()
+            self.dota = None
+        if self.dota_frame is not None or self.sent_idle or self.current and self.current != self.settings.default:
+            self.dota_retry = 0
             self.apply_policy()
+        self.dota_timer.stop()

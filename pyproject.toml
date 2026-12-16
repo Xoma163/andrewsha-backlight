@@ -1,6 +1,6 @@
 [project]
-name = "andrewsha-light"
-version = "0.1.0"
+name = "andrewsha-backlight"
+version = "0.2.0"
 description = "Local RGB lighting controls for BlackWidow V4, MSI Mystic Light, G.Skill DDR5 and AORUS FI32Q"
 requires-python = ">=3.11,<3.14"
 dependencies = [

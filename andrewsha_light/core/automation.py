@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path, PureWindowsPath
 
 from ..platforms import MAC, MAC_DEVICES
+from .dota import DotaOptions
 from .profiles import DEVICE_ZONES, JARGB, MAX_LEDS, ZONE_SIZES
 from .storage import read_json, write_json
 
@@ -73,6 +74,7 @@ class Settings:
     idle_enabled: bool = False
     idle_minutes: int = 10
     idle_screen: bool = False
+    dota: DotaOptions = field(default_factory=DotaOptions)
 
     def resolve(self, process):
         if not self.enabled:
@@ -93,7 +95,8 @@ class Settings:
     def parse(cls, obj, scenes):
         fallback = "main" if "main" in scenes else next(iter(scenes))
         data = {"default": fallback, **obj}
-        settings = cls(output=OutputOptions.from_saved(**data.pop("output", {})), **data)
+        settings = cls(output=OutputOptions.from_saved(**data.pop("output", {})),
+                       dota=DotaOptions.parse(data.pop("dota", {}), scenes), **data)
         if settings.default not in scenes:
             settings.default = fallback
         # A portable backup may contain rules for the other operating system.

@@ -1,0 +1,98 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - 'andrewsha_light/**'
+      - 'tools/**'
+      - '!tools/**/*.md'
+      - '*.bat'
+      - 'pyproject.toml'
+      - 'uv.lock'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: github.ref == 'refs/heads/master'
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: '1'
+      PYTHONHASHSEED: '0'
+      QT_QPA_PLATFORM: offscreen:configfile=ci-screen.json
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Prepare release metadata and pinned PawnIO module
+        shell: pwsh
+        run: |
+          python -m pip install uv==0.10.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          '{"screens":[{"name":"ci","width":1920,"height":1080,"logicalDpi":96,"logicalBaseDpi":96,"dpr":1}]}' |
+            Set-Content ci-screen.json -Encoding ascii
+          @"
+          REPOSITORY = "$env:GITHUB_REPOSITORY"
+          BUILD = $env:GITHUB_RUN_NUMBER
+          "@ | Set-Content andrewsha_light/release_info.py -Encoding utf8NoBOM
+          $zip = "$env:RUNNER_TEMP\modules.zip"
+          Invoke-WebRequest 'https://github.com/namazso/PawnIO.Modules/releases/download/0.2.12/release_0_2_12.zip' -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne '09698897ce19b92f1043a2e322cfcf0b1fe823e0b576971b178a65244fb0af9d') {
+            throw 'Unexpected PawnIO archive'
+          }
+          Expand-Archive $zip "$env:LOCALAPPDATA\andrewsha-light\modules\0.2.12"
+      - name: Test, build and verify distributions
+        shell: pwsh
+        run: |
+          uv sync --frozen --python 3.11
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\.venv\Scripts\python.exe -m unittest discover -s tests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\tools\build.ps1
+          .\.venv\Scripts\python.exe -m tools.release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $check = Start-Process .\dist\andrewsha-light-editor.exe -ArgumentList "--check-update $env:GITHUB_RUN_NUMBER" -Wait -PassThru
+          if ($check.ExitCode) { exit $check.ExitCode }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: distributions
+          path: dist/release/build-${{ github.run_number }}/
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: publish-master
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: distributions
+      - name: Publish only complete releases, in increasing build order
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="build-$GITHUB_RUN_NUMBER"
+          files=("andrewsha-light-$tag-windows-x64.zip" "andrewsha-light-$tag-macos.zip" SHA256SUMS.txt)
+          sha256sum --check SHA256SUMS.txt
+          latest=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName --jq '.[].tagName' |
+            sed -n 's/^build-\([0-9]*\)$/\1/p' | sort -nr | head -1)
+          if (( ${latest:-0} >= GITHUB_RUN_NUMBER )); then exit 0; fi
+          if draft=$(gh release view "$tag" --json isDraft --jq '.isDraft'); then
+            test "$draft" = true
+          else
+            gh release create "$tag" --draft --target "$GITHUB_SHA" --title "andrewsha-backlight · $tag" --generate-notes
+          fi
+          gh release upload "$tag" "${files[@]}" --clobber
+          gh release edit "$tag" --draft=false --latest

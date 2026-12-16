@@ -28,9 +28,11 @@ from ..core.automation import DEFAULT_FPS, FPS_CHOICES
 from ..core.profiles import JARGB, MAX_LEDS, profile_data, profile_names
 from ..core.storage import write_json
 from ..platforms import MAC, MAC_DEVICES
+from ..release_info import BUILD
 from .app import STYLE, TITLES, button, label
 from .combo import ComboBox
 from .diagnostics import device_status, report
+from .updates_ui import UpdateControls
 
 if MAC:
     from ..macos.controller import request
@@ -165,6 +167,11 @@ class SettingsDialog(QDialog):
         self.power_page(self.page("Питание"))
         self.device_page(self.page("Устройства"))
         self.library_page(self.page("Профили"))
+        if not MAC:
+            from .dota_ui import DotaPage
+            self.dota_index = self.stack.count()
+            self.dota = DotaPage(self, self.page("Dota 2", inline_title=True))
+        self.about_index = self.stack.count()
         self.about_page(self.page("О программе"))
         self.nav.currentRowChanged.connect(self.show_page)
         self.nav.setCurrentRow(0)
@@ -176,22 +183,32 @@ class SettingsDialog(QDialog):
         footer.addWidget(button("Сохранить", self.accept, "primary"))
         self.reload()
 
-    def page(self, name):
+    def page(self, name, *, inline_title=False):
         self.nav.addItem(name)
         page = QWidget()
         self.stack.addWidget(page)
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 6, 6, 0)
         layout.setSpacing(12)
-        layout.addWidget(label(name, "title"))
-        layout.addSpacing(4)
+        if not inline_title:
+            layout.addWidget(label(name, "title"))
+            layout.addSpacing(4)
         return layout
 
     def show_page(self, index):
         if index != 3:
             self.stop_test()
         self.stack.setCurrentIndex(index)
-        if index in (3, 5):
+        if not MAC:
+            self.dota.timer.stop()
+            self.dota.preview.timer.stop()
+            if index == self.dota_index:
+                self.dota.find_game()
+                self.dota.refresh()
+                self.dota.update_heroes()
+                self.dota.preview_profile()
+                self.dota.timer.start(1000)
+        if index in (3, self.about_index):
             self.refresh_status()
         if index == 3:
             self.status_timer.start(1000)
@@ -388,7 +405,12 @@ class SettingsDialog(QDialog):
         layout.addStretch()
 
     def about_page(self, layout):
-        layout.addWidget(label(f"{EDITOR_TITLE}  ·  {__version__}", "heading"))
+        version = f"{__version__} · сборка {BUILD}" if BUILD else __version__
+        line = row(layout)
+        title = label(f"{EDITOR_TITLE}  ·  {version}", "heading")
+        title.setWordWrap(True)
+        line.addWidget(title, 1)
+        self.updates = UpdateControls(self, line, layout)
         self.state = label("", "tag")
         self.state.setWordWrap(True)
         layout.addWidget(self.state)
@@ -441,7 +463,7 @@ class SettingsDialog(QDialog):
             widget.setText(text)
             widget.setToolTip(detail)
             widget.setStyleSheet("color:" + color)
-        if self.stack.currentIndex() == 5:
+        if self.stack.currentIndex() == self.about_index:
             path = (self.folder / "controller.log" if MAC else
                     Path(os.environ["PROGRAMFILES"]) / "andrewsha-light/service/service.log")
             try:
@@ -474,6 +496,8 @@ class SettingsDialog(QDialog):
         for zone, field in self.lengths.items():
             field.setValue(settings.lengths[zone])
         self.rules.reload(self.library)
+        if not MAC:
+            self.dota.reload()
         self.export_name.clear()
         self.export_name.addItems(profile_names(self.library.scenes))
         self.export_name.setCurrentText(self.editor.active)
@@ -490,6 +514,8 @@ class SettingsDialog(QDialog):
         settings.output.devices.update({k: f.isChecked() for k, f in self.devices.items()})
         settings.lengths.update({k: f.value() for k, f in self.lengths.items()})
         self.rules.collect()
+        if not MAC:
+            self.dota.collect()
 
     def export(self, backup):
         name = self.export_name.currentText()

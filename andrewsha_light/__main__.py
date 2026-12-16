@@ -8,12 +8,15 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
 from andrewsha_light.platforms import MAC, data_dir, windows_local_dir
+from andrewsha_light.release_info import BUILD
 from andrewsha_light.ui.app import open_editor
 from andrewsha_light.ui.color_dialog import install_translations
 from andrewsha_light.ui.tray import Controller
 
 
 def main(enable_tray=True):
+    if sys.argv[1:2] == ["--check-update"]:
+        return 0 if sys.argv[2:] in ([], [str(BUILD)]) else 1
     if MAC and "--diagnose" in sys.argv:
         from andrewsha_light.macos.usb import diagnose
         return diagnose()

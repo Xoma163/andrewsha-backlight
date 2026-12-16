@@ -1,4 +1,4 @@
-"""Package a fresh Windows build and a clean macOS installer for local distribution."""
+"""Package a fresh Windows build and a clean macOS installer."""
 
 import hashlib
 import sys
@@ -10,10 +10,11 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from andrewsha_light import __version__
 from andrewsha_light.hardware.memory import MODULE_HASH
+from andrewsha_light.release_info import BUILD
 from tools.package_mac import package
 from tools.windows_bundle import DIST, MANIFEST, SERVICE_EXE, package_paths
 
-TAG = f"v{__version__}"
+TAG = f"build-{BUILD}" if BUILD else f"v{__version__}"
 NAME = f"andrewsha-light-{TAG}"
 
 
@@ -73,7 +74,7 @@ def main():
         mac = folder / f"{NAME}-macos.zip"
         windows_zip(windows)
         package(mac)
-        checksums = []
+        checksums = [f"# {TAG}\n"] if BUILD else []
         for path in (windows, mac):
             with ZipFile(path) as archive:
                 if archive.testzip() or len(set(archive.namelist())) != len(archive.namelist()):
