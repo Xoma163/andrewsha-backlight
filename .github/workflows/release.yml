@@ -23,6 +23,7 @@ jobs:
     env:
       PYTHONUTF8: '1'
       PYTHONHASHSEED: '0'
+      UV_LINK_MODE: copy
       QT_QPA_PLATFORM: offscreen:configfile=ci-screen.json
     steps:
       - uses: actions/checkout@v4
@@ -49,8 +50,10 @@ jobs:
           }
           Expand-Archive $zip "$env:LOCALAPPDATA\andrewsha-light\modules\0.2.12"
       - name: Test, build and verify distributions
-        shell: pwsh
+        shell: powershell
         run: |
+          # Child powershell.exe processes must see Windows PowerShell's built-in modules.
+          $env:PSModulePath = "$PSHOME\Modules"
           uv sync --frozen --python 3.11
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           .\.venv\Scripts\python.exe -m unittest discover -s tests

@@ -3,8 +3,9 @@
 import sys
 from pathlib import Path
 
+import pythoncom
 import pywintypes
-from win32com.client import Dispatch
+from win32com.shell import shell, shellcon
 
 from .. import EDITOR_TITLE
 from ..platforms import package_data_dir
@@ -12,7 +13,7 @@ from ..platforms import package_data_dir
 
 def shortcut():
     try:
-        return Path(Dispatch("WScript.Shell").SpecialFolders("Startup")) / "andrewsha-light.lnk"
+        return Path(shell.SHGetSpecialFolderPath(0, shellcon.CSIDL_STARTUP, False)) / "andrewsha-light.lnk"
     except pywintypes.com_error as e:
         raise OSError("Не удалось открыть папку автозагрузки") from e
 
@@ -26,9 +27,13 @@ def _editor_link():
         raise OSError("Файл редактора не найден. Запусти его из новой папки.")
     path = shortcut()
     try:
-        link = Dispatch("WScript.Shell").CreateShortcut(str(path))
-        if path.exists() and Path(link.TargetPath) != exe:
-            raise OSError("Ярлык автозагрузки указывает на другую программу или копию редактора.")
+        # Use the Unicode shell interface for paths outside the system code page.
+        link = pythoncom.CoCreateInstance(shell.CLSID_ShellLink, None, pythoncom.CLSCTX_INPROC_SERVER,
+                                          shell.IID_IShellLinkW)
+        if path.exists():
+            link.QueryInterface(pythoncom.IID_IPersistFile).Load(str(path))
+            if Path(link.GetPath(0)[0]) != exe:
+                raise OSError("Ярлык автозагрузки указывает на другую программу или копию редактора.")
     except pywintypes.com_error as e:
         raise OSError("Не удалось прочитать ярлык автозагрузки") from e
     return path, link, exe
@@ -45,10 +50,10 @@ def set_startup(enabled):
         path.unlink(missing_ok=True)
         return
     try:
-        link.TargetPath = str(exe)
-        link.Description = EDITOR_TITLE
-        link.WorkingDirectory = str(exe.parent)
-        link.Arguments = "--tray"
-        link.Save()
+        link.SetPath(str(exe))
+        link.SetDescription(EDITOR_TITLE)
+        link.SetWorkingDirectory(str(exe.parent))
+        link.SetArguments("--tray")
+        link.QueryInterface(pythoncom.IID_IPersistFile).Save(str(path), 0)
     except pywintypes.com_error as e:
         raise OSError("Не удалось обновить ярлык автозагрузки") from e
