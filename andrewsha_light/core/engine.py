@@ -14,7 +14,7 @@ from time import sleep
 
 from ..hardware.devices import MSI, RAZER, KeyboardStream, apply_scene
 from ..platforms import MAC
-from .automation import FPS_CHOICES, OutputOptions
+from .automation import FPS_CHOICES, POWER_DEFAULTS, OutputOptions
 from .effects import animate
 from .profiles import DEVICE_ZONES, JARGB, Scene
 
@@ -33,6 +33,27 @@ if not MAC:
 def decode(data):
     scene = Scene(**data)
     scene.validate()
+    return scene
+
+
+def decode_power(data, base, *, saved=False):
+    if not isinstance(data, dict) or not data.keys() <= POWER_DEFAULTS.keys():
+        raise ValueError("Некорректный список событий питания")
+    frames = {}
+    for event, values in data.items():
+        scene = Scene.from_saved(**values) if saved else decode(values)
+        if any(len(scene.colors[z]) != len(base.colors[z]) for z in JARGB):
+            raise ValueError("Длина лент профиля события отличается от основной")
+        frames[event] = scene
+    return frames
+
+
+def final_frame(scene):
+    # Software animations cannot run during sleep. Render once without opening a stream.
+    for device in DEVICE_ZONES:
+        if scene.animated(device):
+            scene = animate(scene, device, 0)
+            scene.effects = {**scene.effects, device: "static"}
     return scene
 
 
@@ -61,7 +82,10 @@ class Engine:
         # The macOS process receives the initial profile from its own editor.
         snapshot = json.loads(path.read_text(encoding="utf-8")) if path else vars(Scene.solid("#000000"))
         self.options = OutputOptions.from_saved(**snapshot.pop("output", {}))
+        power = snapshot.pop("power", {})
         self.scene = Scene.from_saved(**snapshot)
+        self.power = decode_power(power, self.scene, saved=True)
+        self.temporary = False
         self.epoch = monotonic()
         self.errors = {}
         self.connected = set()
@@ -145,20 +169,20 @@ class Engine:
             self.errors["keyboard"] = "Клавиатура отключена"
             logging.info("BlackWidow disconnected")
 
-    def _transfer(self, device, source, elapsed, streaming, dark, animation, *, deadline=None):
+    def _transfer(self, device, source, elapsed, streaming, final, animation, *, deadline=None):
         """Worker side: no scheduler lock or mutable control state needed to finish."""
         if device == "keyboard" and not animation:
             self.keyboard.close()
-        frame = source if dark else animate(source, device, elapsed)
+        frame = source if final else animate(source, device, elapsed)
         if device == "keyboard" and streaming:
             # Seed the row cache with the very first frame, including after KVM.
             send = self.frame_outputs[device]
-        elif dark and device in ("monitor", "keyboard"):
+        elif final and device in ("monitor", "keyboard"):
             # A built-in preset must exit before the blackout can take effect.
             # Use a one-shot keyboard write so no stream stays open during sleep.
             send = self.outputs[device]
         else:
-            send = (self.frame_outputs if dark or animation else self.outputs)[device]
+            send = (self.frame_outputs if final or animation else self.outputs)[device]
         sent = send(frame)
         completed = monotonic()
         if deadline is not None:
@@ -204,7 +228,7 @@ class Engine:
                 future, streaming = job
                 self._complete(device, future.result, streaming)
 
-    def _write(self, devices, now, *, dark=False, animation=False, background=False):
+    def _write(self, devices, now, *, final=None, animation=False, background=False):
         if not background:
             self._drain(devices)
         for device in devices:
@@ -213,10 +237,8 @@ class Engine:
             if not animation:
                 self.sent[device].clear()
             testing = device in self.test_devices
-            source = self.sample if testing else self.scene
-            if dark:
-                source = OFF.for_output({z: len(self.scene.colors[z]) for z in JARGB})
-            streaming = not dark and source.animated(device)
+            source = final if final is not None else (self.sample if testing else self.scene)
+            streaming = final is None and source.animated(device)
             if streaming:
                 period = 1 / (self.test_fps if testing else self.options.fps[device])
                 # Compensate small wake-up delays, never catch up with a burst.
@@ -225,7 +247,7 @@ class Engine:
                 self.next_frame[device] = start + period
             else:
                 self.next_frame.pop(device, None)
-            transfer = partial(self._transfer, device, source, now - self.epoch, streaming, dark, animation)
+            transfer = partial(self._transfer, device, source, now - self.epoch, streaming, final is not None, animation)
             if not self.workers:
                 self._complete(device, transfer, streaming)
                 continue
@@ -252,6 +274,10 @@ class Engine:
             if msg.get("op") == "device" and msg.keys() == {"op", "device", "test_fps"}:
                 return self._test(msg["device"], msg["test_fps"], monotonic())
             scene = decode(msg["scene"])
+            if "power" in msg and (msg["op"] != "profile" or "base" not in msg):
+                raise ValueError("Профили событий требуют основного профиля")
+            if "temporary" in msg and type(msg["temporary"]) is not bool:
+                raise ValueError("Некорректный признак временной сцены")
             if msg["op"] == "profile":
                 self._drain(self.pending)
                 now = monotonic()
@@ -259,14 +285,19 @@ class Engine:
                 if "base" in msg:
                     base = decode(msg["base"])
                     options = OutputOptions(**msg["output"]) if "output" in msg else self.options
+                    power = decode_power(msg.get("power", {}), base)
                     if self.path is not None:
                         tmp = self.path.with_suffix(".tmp")
-                        tmp.write_text(json.dumps({**vars(base), "output": asdict(options)}), encoding="utf-8")
+                        snapshot = {**vars(base), "output": asdict(options)}
+                        if power:
+                            snapshot["power"] = {key: vars(frame) for key, frame in power.items()}
+                        tmp.write_text(json.dumps(snapshot), encoding="utf-8")
                         tmp.replace(self.path)
                     elif self.second_pass:
                         self.second_pass = False
                         self.reapply_at = now + options.repeat_seconds if options.repeat_seconds else None
                     self.options = options
+                    self.power = power
                     if not options.devices["keyboard"]:
                         self.keyboard_events.clear()
                     if self.monitor is not None and not options.devices["monitor"]:
@@ -280,6 +311,7 @@ class Engine:
                     if not options.repeat_seconds:
                         self.reapply_at = None
                 self.scene = scene
+                self.temporary = msg.get("temporary", False)
                 self._cancel_test()
                 self.epoch = now
                 devices = tuple(DEVICE_ZONES)
@@ -288,6 +320,8 @@ class Engine:
                 if device not in self.outputs or not self.options.devices[device]:
                     raise RuntimeError("Управление устройством отключено")
                 self._drain((device,))
+                if "temporary" in msg:
+                    self.temporary = msg["temporary"]
                 now = monotonic()
                 self.drop_test_device(device)
                 # Other devices may still be reading the previous scene.
@@ -309,7 +343,10 @@ class Engine:
                 self.keyboard.close()
             self._write(devices, now)
             self.wake.set()
-            return {"errors": {d: self.errors[d] for d in devices if d in self.errors}}
+            reply = {"errors": {d: self.errors[d] for d in devices if d in self.errors}}
+            if "power" in msg:
+                reply["power_ready"] = True
+            return reply
 
     def suspend(self, shutdown=False):
         with self.lock:
@@ -327,8 +364,12 @@ class Engine:
             self.reapply_at = None
             if not (self.options.off_shutdown if shutdown else self.options.off_sleep):
                 return
-            self._write(DEVICE_ZONES, monotonic(), dark=True)
-            logging.info("Lights off: %s; errors=%s", "shutdown" if shutdown else "suspend", list(self.errors))
+            event = "shutdown" if shutdown else "sleep"
+            frame = self.power.get(event)
+            if frame is None:
+                frame = OFF.for_output({z: len(self.scene.colors[z]) for z in JARGB})
+            self._write(DEVICE_ZONES, monotonic(), final=final_frame(frame))
+            logging.info("Power event: %s; errors=%s", event, list(self.errors))
 
     def resume(self):
         with self.lock:
@@ -336,6 +377,9 @@ class Engine:
                 return
             self.sleeping = False
             self.retry.clear()
+            if self.options.restore and "wake" in self.power and not self.temporary:
+                self.scene = self.power["wake"]
+                self.epoch = monotonic()
             self.reapply_at = monotonic() if self.options.restore else None
             self.second_pass = True
             self.wake.set()

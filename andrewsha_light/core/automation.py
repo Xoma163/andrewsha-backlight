@@ -6,11 +6,13 @@ from pathlib import Path, PureWindowsPath
 
 from ..platforms import MAC, MAC_DEVICES
 from .dota import DotaOptions
-from .profiles import DEVICE_ZONES, JARGB, MAX_LEDS, ZONE_SIZES
+from .profiles import DEVICE_ZONES, JARGB, MAX_LEDS, ZONE_SIZES, Scene
 from .storage import read_json, write_json
 
 FPS_CHOICES = (5, 10, 15, 30, 60, 120)
 DEFAULT_FPS = {"keyboard": 15, "case": 30, "memory": 15, "monitor": 60}
+SESSION_DEFAULTS = {"lock": "off", "unlock": "restore"}
+POWER_DEFAULTS = {"sleep": "off", "wake": "restore", "shutdown": "off"}
 
 
 @dataclass
@@ -75,6 +77,37 @@ class Settings:
     idle_minutes: int = 10
     idle_screen: bool = False
     dota: DotaOptions = field(default_factory=DotaOptions)
+    session: dict[str, str] = field(default_factory=SESSION_DEFAULTS.copy)
+    # Only actions not representable by the original three service flags.
+    power: dict[str, str] = field(default_factory=dict)
+
+    def power_actions(self):
+        flags = {"sleep": self.output.off_sleep, "wake": self.output.restore, "shutdown": self.output.off_shutdown}
+        return {key: self.power.get(key, action if flags[key] else "keep")
+                for key, action in POWER_DEFAULTS.items()}
+
+    def set_power_actions(self, actions):
+        self.output.off_sleep = actions["sleep"] != "keep"
+        self.output.restore = actions["wake"] != "keep"
+        self.output.off_shutdown = actions["shutdown"] != "keep"
+        self.power = {key: action for key, action in actions.items()
+                      if action not in ("keep", POWER_DEFAULTS[key])}
+
+    def power_frames(self, scenes):
+        """Send validated output copies, never profile names or the user's library."""
+        if not self.enabled:
+            return {}
+        frames = {}
+        for key, action in self.power.items():
+            name = self.session_profile(action)
+            scene = scenes[name] if name else Scene.solid("#000000")
+            frames[key] = vars(scene.for_output(self.lengths))
+        return frames
+
+    def session_profile(self, action):
+        if not self.enabled or action == "off":
+            return None
+        return self.default if action == "default" else action.removeprefix("profile:")
 
     def resolve(self, process):
         if not self.enabled:
@@ -99,6 +132,20 @@ class Settings:
                        dota=DotaOptions.parse(data.pop("dota", {}), scenes), **data)
         if settings.default not in scenes:
             settings.default = fallback
+        if not isinstance(settings.session, dict) or not isinstance(settings.power, dict):
+            raise ValueError("Некорректные настройки событий")
+        # Prefix names so profiles called "off" or "default" remain selectable.
+        valid = {"off", "keep", "default", *("profile:" + name for name in scenes)}
+
+        def checked(values, defaults):
+            result = {}
+            for event, default in defaults.items():
+                action = values.get(event)
+                result[event] = action if isinstance(action, str) and action in valid | {default} else default
+            return result
+
+        settings.session = checked(settings.session, SESSION_DEFAULTS)
+        settings.set_power_actions(checked(settings.power_actions(), POWER_DEFAULTS))
         # A portable backup may contain rules for the other operating system.
         foreign = ".exe" if MAC else ".app"
         settings.rules = {exe_name(k): v for k, v in settings.rules.items()

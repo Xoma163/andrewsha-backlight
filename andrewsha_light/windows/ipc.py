@@ -2,6 +2,7 @@
 
 import json
 import logging
+from base64 import b64decode, b64encode
 from contextlib import suppress
 
 import pywintypes
@@ -10,11 +11,69 @@ import win32file
 import win32pipe
 import win32security
 
+from ..core.profiles import Scene
+
 PIPE = r"\\.\pipe\andrewsha-light-v1"
 SIZE = 32768
 
 
+def _pack_scene(values):
+    # Up to five full scenes (current, base and three events) share one atomic write.
+    # All LED indices fit in a byte; the receiving engine still validates each scene.
+    scene = Scene(**values)
+    scene.validate()
+    colors = {zone: b64encode(bytes.fromhex("".join(c[1:] for c in pixels))).decode("ascii")
+              for zone, pixels in scene.colors.items()}
+    masks = {device: {zone: b64encode(bytes(indices)).decode("ascii") for zone, indices in mask.items()}
+             for device, mask in scene.masks.items()}
+    return {**values, "colors": colors, "masks": masks}
+
+
+def _unpack_scene(values):
+    colors = {}
+    for zone, encoded in values["colors"].items():
+        rgb = b64decode(encoded, validate=True)
+        if len(rgb) % 3:
+            raise ValueError("Неполная RGB-тройка")
+        colors[zone] = ["#" + rgb[i:i + 3].hex() for i in range(0, len(rgb), 3)]
+    masks = {device: {zone: list(b64decode(encoded, validate=True)) for zone, encoded in mask.items()}
+             for device, mask in values["masks"].items()}
+    return {**values, "colors": colors, "masks": masks}
+
+
+def _map_scenes(message, convert):
+    result = dict(message)
+    for key in ("scene", "base"):
+        if key in result:
+            result[key] = convert(message[key])
+    if "power" in message:
+        result["power"] = {key: convert(frame) for key, frame in message["power"].items()}
+    return result
+
+
+def encode_message(message):
+    data = json.dumps(message, separators=(",", ":")).encode()
+    if len(data) > SIZE:
+        compact = _map_scenes(message, _pack_scene)
+        data = json.dumps({**compact, "packed": True}, separators=(",", ":")).encode()
+    if len(data) > SIZE:
+        raise ValueError("Превышен размер сообщения подсветки")
+    return data
+
+
+def decode_message(data):
+    if len(data) > SIZE:
+        raise ValueError("Превышен размер сообщения подсветки")
+    message = json.loads(data)
+    if not isinstance(message, dict):
+        raise ValueError("Некорректное сообщение подсветки")
+    if message.pop("packed", False) is True:
+        return _map_scenes(message, _unpack_scene)
+    return message
+
+
 def request(message):
+    data = encode_message(message)
     try:
         win32pipe.WaitNamedPipe(PIPE, 1200)
         handle = win32file.CreateFile(
@@ -25,7 +84,7 @@ def request(message):
             if win32pipe.GetNamedPipeServerSessionId(handle) != 0:
                 raise RuntimeError("Неизвестный сервер подсветки")
             win32pipe.SetNamedPipeHandleState(handle, win32pipe.PIPE_READMODE_MESSAGE, None, None)
-            _, reply = win32pipe.TransactNamedPipe(handle, json.dumps(message).encode(), SIZE)
+            _, reply = win32pipe.TransactNamedPipe(handle, data, SIZE)
         finally:
             handle.Close()
     except pywintypes.error as e:
@@ -61,7 +120,7 @@ def serve(pipe, engine):
             if code:
                 continue
             try:
-                result = engine.request(json.loads(data))
+                result = engine.request(decode_message(data))
             except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
                 result = {"error": "Некорректные данные профиля"}
             except (RuntimeError, OSError) as e:

@@ -171,6 +171,8 @@ raise SystemExit(app.main(enable_tray=False))
         path = self.path.with_name("automation.json")
         settings = Settings("Игра", {"a.exe": "Игра", "b.exe": original})
         settings.dota.heroes["phoenix"] = "Игра"
+        settings.session = {"lock": "profile:Игра", "unlock": "profile:Игра"}
+        settings.power = {"sleep": "profile:Игра", "wake": "profile:Игра"}
         settings.save(path)
         e.paint_color("#123456")
         with patch.object(QInputDialog, "getText", return_value=("Игры", True)):
@@ -185,6 +187,8 @@ raise SystemExit(app.main(enable_tray=False))
         self.assertEqual(settings.default, "Игры")
         self.assertEqual(settings.rules["a.exe"], "Игры")
         self.assertEqual(settings.dota.heroes["phoenix"], "Игры")
+        self.assertEqual(settings.session, {"lock": "profile:Игры", "unlock": "profile:Игры"})
+        self.assertEqual(settings.power, {"sleep": "profile:Игры", "wake": "profile:Игры"})
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
             e.delete_button.click()
         self.assertEqual(e.active, "Игры")
@@ -194,6 +198,8 @@ raise SystemExit(app.main(enable_tray=False))
         self.assertEqual(settings.default, original)
         self.assertEqual(settings.rules, {"b.exe": original})
         self.assertEqual(settings.dota.heroes, {})
+        self.assertEqual(settings.session, {"lock": "off", "unlock": "restore"})
+        self.assertEqual(settings.power, {})
         self.assertNotIn("Игры", load(self.path))
         self.assertFalse(e.dirty)
         self.assertFalse(e.past)

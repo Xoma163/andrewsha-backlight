@@ -15,7 +15,7 @@ from PySide6.QtWidgets import QApplication
 from andrewsha_light.core.automation import OutputOptions, Settings
 from andrewsha_light.core.engine import Engine
 from andrewsha_light.core.library import Library
-from andrewsha_light.core.profiles import DEVICE_ZONES, Scene, profile_data
+from andrewsha_light.core.profiles import DEVICE_ZONES, JARGB, MAX_LEDS, Scene, profile_data
 from andrewsha_light.core.storage import load_profiles as load
 from andrewsha_light.core.storage import save_profiles as save
 from andrewsha_light.core.storage import write_json
@@ -24,7 +24,7 @@ from andrewsha_light.platforms import data_dir, windows_local_dir
 from andrewsha_light.ui.app import Editor
 from andrewsha_light.ui.diagnostics import device_status, report
 from andrewsha_light.ui.tray import Controller, RulesPage, SettingsDialog
-from andrewsha_light.windows import startup
+from andrewsha_light.windows import ipc, startup
 
 
 class SettingsTest(unittest.TestCase):
@@ -250,6 +250,98 @@ class SettingsTest(unittest.TestCase):
         self.outputs["keyboard"].assert_not_called()
         self.outputs["case"].assert_called_with(Scene.solid("#000000"))
 
+    def test_event_table_converts_legacy_flags_and_round_trips_profiles(self):
+        settings = Settings.parse({"output": {"off_sleep": False, "restore": False}}, self.scenes)
+        self.assertEqual(settings.power_actions(), {"sleep": "keep", "wake": "keep", "shutdown": "off"})
+        self.library.settings = settings
+        editor = Editor(self.path, self.scenes)
+        self.addCleanup(editor.deleteLater)
+        dialog = SettingsDialog(editor, self.library, RulesPage(editor, settings, []), None)
+        self.assertEqual([dialog.nav.item(i).text() for i in range(dialog.nav.count())],
+                         ["Общие", "Устройства", "События", "Профили", "Автопрофили", "Dota 2", "О программе"])
+        self.assertEqual(set(dialog.session), {"lock", "unlock", "sleep", "wake", "shutdown"})
+        for key, combo in dialog.session.items():
+            self.assertEqual([combo.itemData(i) for i in range(3)], ["keep", "default", "off"])
+            self.assertEqual(combo.findData("restore") >= 0, key in ("wake", "unlock"))
+            self.assertGreaterEqual(combo.findData("profile:Игры"), 0)
+        actions = {"sleep": "profile:Игры", "wake": "off", "shutdown": "default"}
+        for key, action in actions.items():
+            combo = dialog.session[key]
+            combo.setCurrentIndex(combo.findData(action))
+        self.assertFalse(settings.power)
+        dialog.collect()
+        settings.save(self.root / "automation.json")
+        saved = Settings.load(self.root / "automation.json", self.scenes)
+        self.assertEqual(saved.power_actions(), actions)
+        self.assertTrue(saved.output.restore)
+        self.assertTrue(saved.output.off_sleep)
+        self.assertEqual(Settings.parse(asdict(saved), {"main": self.scenes["main"]}).power_actions()["sleep"], "off")
+        saved.enabled = False
+        self.assertEqual(saved.power_frames(self.scenes), {})
+
+    def test_power_scenes_survive_restart_and_do_not_replace_base(self):
+        self.settings.set_power_actions({"sleep": "profile:Игры", "wake": "off", "shutdown": "default"})
+        self.settings.output.devices["memory"] = False
+        main, game = self.scenes["main"], self.scenes["Игры"]
+        game.effects["keyboard"] = "gradient"
+        engine = Engine(self.boot, self.outputs)
+        msg = {"op": "profile", "scene": vars(game), "base": vars(main),
+               "output": asdict(self.settings.output), "power": self.settings.power_frames(self.scenes)}
+        self.assertTrue(engine.request(msg)["power_ready"])
+        before = self.boot.read_bytes()
+        self.assertNotIn("Игры", self.boot.read_text(encoding="utf-8"))
+        engine = Engine(self.boot, self.outputs)
+        self.assertEqual(engine.scene, main)
+        engine.suspend()
+        frozen = self.outputs["keyboard"].call_args.args[0]
+        self.assertNotEqual(frozen.rgb("keys"), game.rgb("keys"))
+        self.assertFalse(frozen.animated("keyboard"))
+        self.assertEqual(self.outputs["case"].call_args.args[0].rgb("argb1"), game.rgb("argb1"))
+        self.assertTrue(engine.power["sleep"].animated("keyboard"))
+        self.assertFalse(engine.next_frame)
+        engine.resume()
+        engine.tick()
+        self.outputs["keyboard"].assert_called_with(Scene.solid("#000000"))
+        engine.suspend(shutdown=True)
+        self.outputs["case"].assert_called_with(main)
+        self.outputs["memory"].assert_not_called()
+        self.assertEqual(self.boot.read_bytes(), before)
+
+    def test_invalid_event_rejected_before_base_or_hardware_changes(self):
+        engine = Engine(self.boot, self.outputs)
+        before = self.boot.read_bytes()
+        frame = vars(self.scenes["Игры"])
+        for power in ({"login": frame}, {"wake": "file"}, {"sleep": {"colors": {}}},
+                      {"shutdown": vars(self.scenes["main"].for_output({"argb1": 222}))}):
+            with self.assertRaises((ValueError, TypeError)):
+                engine.request({"op": "profile", "scene": frame, "base": frame, "power": power})
+        self.assertEqual(self.boot.read_bytes(), before)
+        self.assertEqual(engine.scene, self.scenes["main"])
+        for output in self.outputs.values():
+            output.assert_not_called()
+
+    def test_largest_power_request_stays_inside_single_pipe_message(self):
+        scene = self.scenes["Игры"].for_output(dict.fromkeys(JARGB, MAX_LEDS))
+        for device in DEVICE_ZONES:
+            scene.set_effect_cells(device, scene.effect_cells(device))
+            scene.effects[device] = "gradient"
+            scene.gradients[device] = {"mode": "wave", "angle": 359, "transition_ms": 30000,
+                                       "colors": ["#fe00ee"] * 10}
+        frame = vars(scene)
+        message = {"op": "profile", "base": frame, "scene": frame, "temporary": True,
+                   "power": dict.fromkeys(("sleep", "wake", "shutdown"), frame),
+                   "output": asdict(self.settings.output)}
+        data = ipc.encode_message(message)
+        self.assertLessEqual(len(data), ipc.SIZE)
+        self.assertTrue(json.loads(data)["packed"])
+        self.assertEqual(ipc.decode_message(data), message)
+        bad = json.loads(data)
+        bad["power"]["sleep"]["colors"]["keys"] = "AA=="
+        with self.assertRaises(ValueError):
+            ipc.decode_message(json.dumps(bad, separators=(",", ":")).encode())
+        with self.assertRaises(ValueError):
+            ipc.decode_message(b" " * (ipc.SIZE + 1))
+
     def test_retired_fps_migrates_only_from_disk(self):
         legacy = {"keyboard_fps": 90}
         settings = Settings.parse({"output": legacy}, self.scenes)
@@ -317,7 +409,8 @@ class SettingsTest(unittest.TestCase):
         self.addCleanup(editor.deleteLater)
         rules = RulesPage(editor, self.library.settings, [])
         dialog = SettingsDialog(editor, self.library, rules, None)
-        dialog.nav.setCurrentRow(3)
+        dialog.nav.setCurrentRow(1)
+        self.assertTrue(dialog.status_timer.isActive())
         dialog.test_buttons["keyboard"].click()
         self.assertEqual(engine.test_fps, 120)
         dialog.trial_rate.setCurrentIndex(dialog.trial_rate.findData(5))
@@ -327,6 +420,12 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(engine.test_devices, {"memory"})
         self.assertNotIn("keyboard", engine.next_frame)
         dialog.stop_test()
+        dialog.all_button.click()
+        self.assertEqual(engine.test_devices, set(DEVICE_ZONES))
+        dialog.nav.setCurrentRow(3)
+        self.assertFalse(dialog.status_timer.isActive())
+        self.assertIsNone(engine.test_fps)
+        dialog.nav.setCurrentRow(1)
         dialog.all_button.click()
         self.assertEqual(engine.test_devices, set(DEVICE_ZONES))
         dialog.reject()

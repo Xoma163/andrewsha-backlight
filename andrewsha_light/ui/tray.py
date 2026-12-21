@@ -209,6 +209,9 @@ class Controller(QObject):
         self.dota_timer.setInterval(100)
         self.dota_timer.timeout.connect(self.update_dota)
         self.idle = self.sent_idle = None
+        self.locked = False
+        self.event_action = None
+        self.power_ready = False
         self.screen = None
         self.idle_timer = QTimer(self)
         self.idle_timer.timeout.connect(self.check_idle)
@@ -245,6 +248,9 @@ class Controller(QObject):
         self.watcher = ForegroundWatcher(self)
         self.apply_preferences()
         self.watcher.changed.connect(self.foreground)
+        # Never run IPC or USB transfers inside a native session callback.
+        self.watcher.lock_changed.connect(self.session_changed, Qt.ConnectionType.QueuedConnection)
+        self.watcher.resumed.connect(self.power_resumed, Qt.ConnectionType.QueuedConnection)
         QApplication.instance().aboutToQuit.connect(self.stop)
         self.watcher.sample()
         if self.current is False and not self.retry.isActive():
@@ -268,8 +274,8 @@ class Controller(QObject):
                 except (ImportError, OSError, AttributeError) as e:
                     QMessageBox.warning(self.editor, "Не удалось отслеживать экран", str(e))
                     return
-            self.idle = self.idle_target()
             self.idle_timer.start(500)
+        self.idle = self.idle_target()
 
     def configure_dota(self):
         self.dota_error = ""
@@ -303,6 +309,9 @@ class Controller(QObject):
 
     def update_dota(self):
         """Only replace the keyboard. Keep the last ordinary device edits for restoration."""
+        if self.locked or self.event_action:
+            self.dota_timer.stop()
+            return
         active = (self.dota is not None and self.process.casefold() == "dota2.exe"
                   and self.settings.enabled and self.settings.output.devices["keyboard"]
                   and self.idle is None and self.sent_idle is None)
@@ -329,8 +338,55 @@ class Controller(QObject):
         if reply["errors"]:
             self.dota_retry = monotonic() + 2
 
+    def power_resumed(self):
+        # Engine applies the wake scene even without an editor. Mirror it here so
+        # a later idle/lock cycle restores this scene instead of the pre-sleep one.
+        action = self.settings.power.get("wake")
+        if not (action and self.settings.enabled and self.power_ready):
+            return
+        self.live_timer.stop()
+        self.pending.clear()
+        self.dota_timer.stop()
+        self.dota_frame = None
+        self.event_action = action
+        self.current = self.policy_profile()
+        scene = self.editor.scenes[self.current] if self.current else Scene.solid("#000000")
+        self.applied = deepcopy(scene.for_output(self.settings.lengths))
+        if self.idle == "keyboard":
+            # Keep only the keyboard dark. Other devices should use the wake profile.
+            self.apply_policy(force=True)
+        elif not self.idle:
+            title = self.current or "Выключено"
+            self.tray.setToolTip(f"{EDITOR_TITLE} · {title}")
+            self.editor.status.setText(f"После пробуждения: {title}")
+
+    def session_changed(self, locked):
+        if locked == self.locked:
+            return
+        self.locked = locked
+        self.watcher.timer.stop()
+        if locked:
+            self.dota_timer.stop()
+            self.live_timer.stop()
+            self.pending.clear()
+        else:
+            self.watcher.timer.start()
+            action = self.settings.session["unlock"]
+            if action == "keep":
+                action = self.settings.session["lock"]
+            if self.settings.enabled and action not in ("restore", "keep"):
+                self.event_action = action
+                # An explicit profile means its saved colors, even for the same name.
+                self.current = False
+        self.idle = self.idle_target()
+        self.apply_policy()
+
     def idle_target(self):
-        if not self.settings.enabled or not self.settings.idle_enabled:
+        if not self.settings.enabled:
+            return None
+        if self.locked and self.settings.session["lock"] != "keep":
+            return "lock"
+        if not self.settings.idle_enabled:
             return None
         if self.settings.idle_screen:
             if self.settings.output.devices["keyboard"] and self.screen and self.screen.off:
@@ -394,7 +450,7 @@ class Controller(QObject):
             return False
 
     def queue_preview(self, device):
-        if (self.settings.live and self.settings.enabled and self.settings.output.devices[device]
+        if (not self.locked and self.settings.live and self.settings.enabled and self.settings.output.devices[device]
                 and self.current == self.editor.active):
             self.pending.add(device)
             if not self.live_timer.isActive():
@@ -407,6 +463,11 @@ class Controller(QObject):
                 self.send_device(device)
 
     def foreground(self, process):
+        if self.locked:
+            return
+        if (self.settings.resolve(process) != self.settings.resolve(self.process)
+                or self.dota and process.casefold() == "dota2.exe" and self.process.casefold() != "dota2.exe"):
+            self.event_action = None
         self.process = process
         if process:
             self.recent = [process] + [x for x in self.recent if x != process][:14]
@@ -419,6 +480,11 @@ class Controller(QObject):
             status = {}
         self.editor.show_connections(status)
 
+    def policy_profile(self):
+        if self.event_action:
+            return self.settings.session_profile(self.event_action)
+        return self.settings.resolve(self.process)
+
     def transmit(self, message):
         try:
             reply = request(message)
@@ -426,6 +492,11 @@ class Controller(QObject):
             self.editor.status.setText(str(e))
             self.tray.setToolTip(f"{EDITOR_TITLE} · {e}")
             return False
+        if "base" in message:
+            self.power_ready = reply.get("power_ready", False)
+            if "power" in message and not self.power_ready:
+                self.editor.status.setText("Для профилей событий обнови службу Windows вместе с редактором.")
+                return True
         errors = reply["errors"]
         if errors:
             details = "; ".join(f"{DEVICES.get(k, k)}: {v}" for k, v in errors.items())
@@ -433,7 +504,7 @@ class Controller(QObject):
         elif message["op"] == "device":
             self.editor.status.setText("Настройки устройства применены.")
         else:
-            name = self.settings.resolve(self.process)
+            name = self.policy_profile()
             enabled = [self.settings.output.devices[d] for d in DEVICES]
             targets = "ко всем устройствам" if all(enabled) else "к выбранным устройствам"
             text = f"Профиль «{name}» применён {targets}." if name else "Подсветка выключена."
@@ -441,7 +512,9 @@ class Controller(QObject):
         return True
 
     def apply_policy(self, force=False):
-        name = self.settings.resolve(self.process)
+        if self.sync_base:
+            self.event_action = None
+        name = self.policy_profile()
         same = self.current == name and not force and not self.sync_base
         if same and self.idle == self.sent_idle:
             self.update_dota()
@@ -454,20 +527,32 @@ class Controller(QObject):
         # Idle is temporary. Keep the last applied per-device edits for wake, never in boot.json.
         scene = self.applied if same else (scenes[name] if name else off).for_output(self.settings.lengths)
         frame = scene
-        if self.idle == "all":
+        if self.idle == "lock":
+            target = self.settings.session_profile(self.settings.session["lock"])
+            frame = (scenes[target] if target else off).for_output(self.settings.lengths)
+        elif self.idle == "all":
             frame = off.for_output(self.settings.lengths)
         elif self.idle == "keyboard":
             frame = deepcopy(scene)
             frame.brightness["keyboard"] = 0
             frame.effects["keyboard"] = "static"
         msg = {"op": "profile", "scene": vars(frame)}
-        if same and "all" not in (self.idle, self.sent_idle):
+        if same and {self.idle, self.sent_idle} <= {None, "keyboard"}:
             msg.update(op="device", device="keyboard")
+        if "wake" in self.settings.power and (self.idle or self.sent_idle):
+            msg["temporary"] = self.idle is not None
         if self.sync_base:
             base = scenes[self.settings.default] if self.settings.enabled else off
             msg["base"] = vars(base.for_output(self.settings.lengths))
             msg["output"] = asdict(self.settings.output)
-        if not self.transmit(msg):
+            power = self.settings.power_frames(scenes)
+            if power:
+                msg["power"] = power
+        # "Keep" adopts an already running lock profile without restarting its animation.
+        keep = (self.sent_idle == "lock" and self.idle is None and not self.sync_base
+                and self.settings.session["unlock"] == "keep"
+                and self.event_action == self.settings.session["lock"] and "temporary" not in msg)
+        if not keep and not self.transmit(msg):
             self.retry.start(4000)
             return
         self.retry.stop()
@@ -480,20 +565,27 @@ class Controller(QObject):
             self.applied = deepcopy(scene)
         self.update_dota()
         title = name or "Выключено"
-        if self.idle:
+        if self.idle == "lock":
+            title = "Экран заблокирован"
+            self.editor.status.setText(title)
+        elif self.idle:
             title = "Клавиатура погашена" if self.idle == "keyboard" else "Бездействие"
             self.editor.status.setText(title + " · подсветка восстановится автоматически.")
         elif same and msg["op"] == "device":
             self.editor.status.setText("Подсветка клавиатуры восстановлена.")
+        elif keep:
+            self.editor.status.setText(title)
         self.tray.setToolTip(f"{EDITOR_TITLE} · {title}")
 
     def send_device(self, device):
         self.pending.discard(device)
+        if self.locked:
+            return
         if not self.settings.output.devices[device]:
             self.editor.status.setText("Управление отключено в разделе «Устройства».")
             return
         if not self.settings.enabled:
-            self.editor.status.setText("Подсветка выключена. Выбери профиль или включи её в настройках питания.")
+            self.editor.status.setText("Подсветка выключена. Выбери профиль или включи её в разделе «События».")
             return
         if self.idle in ("all", device):
             self.check_idle()
@@ -513,7 +605,7 @@ class Controller(QObject):
                     target.pop(device, None)
 
     def on_save(self, name):
-        if name == self.settings.default:
+        if name == self.settings.default or "profile:" + name in self.settings.power.values():
             self.sync_base = True
         if self.sync_base or name == self.current:
             self.apply_policy(force=True)
@@ -622,7 +714,9 @@ class Controller(QObject):
         if self.dota:
             self.dota.close()
             self.dota = None
-        if self.dota_frame is not None or self.sent_idle or self.current and self.current != self.settings.default:
+        if not self.locked and (self.event_action or self.dota_frame is not None or self.sent_idle
+                                or self.current and self.current != self.settings.default):
+            self.event_action = None
             self.dota_retry = 0
             self.apply_policy()
         self.dota_timer.stop()

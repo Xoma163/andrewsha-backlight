@@ -99,7 +99,10 @@ def prepare_boot(folder, path):
         output = OutputOptions(devices=dict.fromkeys(DEVICE_ZONES, False))
     scene.validate()
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps({**vars(scene), "output": asdict(output)}), encoding="utf-8")
+    snapshot = {**vars(scene), "output": asdict(output)}
+    if scenes and (frames := policy.power_frames(scenes)):
+        snapshot["power"] = frames
+    tmp.write_text(json.dumps(snapshot), encoding="utf-8")
     tmp.replace(path)
 
 

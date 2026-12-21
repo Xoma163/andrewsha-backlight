@@ -99,7 +99,8 @@ class PolicyTest(unittest.TestCase):
 
     def idle_controller(self, **options):
         from PySide6.QtGui import QIcon
-        replace(self.settings, idle_enabled=True, **options).save(self.path)
+        options.setdefault("idle_enabled", True)
+        replace(self.settings, **options).save(self.path)
         editor = Editor(self.path.with_name("profiles"), self.scenes)
         self.addCleanup(editor.deleteLater)
         self.enterContext(patch("andrewsha_light.ui.tray.ForegroundWatcher"))
@@ -110,6 +111,131 @@ class PolicyTest(unittest.TestCase):
         self.addCleanup(control.idle_timer.stop)
         self.send.reset_mock()
         return control
+
+    def test_lock_restores_last_applied_edits_without_idle_or_boot_changes(self):
+        control = self.idle_controller(idle_enabled=False, live=True)
+        control.editor.scene.colors["keys"][50] = "#ffff00"
+        control.send_device("keyboard")
+        control.editor.scene.colors["keys"][50] = "#aa1122"
+        control.queue_preview("keyboard")
+        self.send.reset_mock()
+        control.session_changed(True)
+        control.session_changed(True)
+        control.foreground("game.exe")
+        control.flush_preview()
+        control.send_device("keyboard")
+        control.check_idle()
+        self.send.assert_called_once_with({"op": "profile", "scene": vars(Scene.solid("#000000"))})
+        control.session_changed(False)
+        control.session_changed(False)
+        self.assertEqual(self.send.call_count, 2)
+        restored = self.send.call_args.args[0]
+        self.assertEqual(restored.keys(), {"op", "scene"})
+        self.assertEqual(restored["scene"]["colors"]["keys"][50], "#ffff00")
+        self.assertEqual(control.editor.scene.colors["keys"][50], "#aa1122")
+        self.assertEqual(control.settings.default, "main")
+        self.assertFalse(control.idle_timer.isActive())
+
+    @patch("andrewsha_light.ui.tray.idle_seconds", return_value=0)
+    def test_session_profiles_override_idle_and_do_not_replace_default(self, idle):
+        self.scenes["Ночь"] = Scene.solid("#000011")
+        actions = {"lock": "profile:Ночь", "unlock": "profile:Игра"}
+        control = self.idle_controller(session=actions)
+        control.session_changed(True)
+        idle.return_value = 1200
+        control.check_idle()
+        self.send.assert_called_once_with({"op": "profile", "scene": vars(self.scenes["Ночь"])})
+        idle.return_value = 0
+        control.session_changed(False)
+        control.foreground("browser.exe")
+        self.assertEqual(self.send.call_count, 2)
+        self.assertEqual(self.send.call_args.args[0], {"op": "profile", "scene": vars(self.scenes["Игра"])})
+        self.assertEqual(control.editor.active, "main")
+        self.assertEqual(Settings.load(self.path, self.scenes).default, "main")
+        control.foreground("game.exe")
+        control.foreground("browser.exe")
+        self.assertEqual(control.current, "main")
+
+    def test_locked_wake_defers_selected_profile_until_unlock(self):
+        engine = Engine(None, {device: Mock() for device in DEVICE_ZONES})
+        control = self.idle_controller(idle_enabled=False, power={"wake": "profile:Игра"})
+        self.send.side_effect = engine.request
+        control.sync_base = True
+        control.apply_policy()
+        control.session_changed(True)
+        engine.suspend()
+        engine.resume()
+        engine.tick()
+        control.power_resumed()
+        self.assertEqual(engine.scene, Scene.solid("#000000"))
+        control.session_changed(False)
+        self.assertEqual(engine.scene, self.scenes["Игра"])
+        self.assertEqual(control.settings.default, "main")
+        self.assertFalse(engine.temporary)
+        control.select("main")
+        engine.suspend()
+        engine.resume()
+        engine.tick()
+        control.power_resumed()
+        self.assertEqual(engine.scene, self.scenes["Игра"])
+        self.assertEqual(control.applied, engine.scene)
+        self.assertEqual(control.editor.active, "main")
+
+    def test_keep_lock_scene_and_manual_off(self):
+        control = self.idle_controller(idle_enabled=False, session={"lock": "profile:Игра", "unlock": "keep"})
+        control.session_changed(True)
+        control.session_changed(False)
+        self.send.assert_called_once_with({"op": "profile", "scene": vars(self.scenes["Игра"])})
+        self.assertEqual(control.current, "Игра")
+        control.select("main")
+        self.assertEqual(control.current, "main")
+        control.change(replace(control.settings, enabled=False))
+        self.send.reset_mock()
+        control.session_changed(True)
+        control.session_changed(False)
+        self.send.assert_not_called()
+
+    def test_keep_on_lock_and_default_on_unlock(self):
+        control = self.idle_controller(idle_enabled=False, session={"lock": "keep", "unlock": "default"})
+        control.foreground("game.exe")
+        self.send.reset_mock()
+        control.session_changed(True)
+        self.send.assert_not_called()
+        control.session_changed(False)
+        self.send.assert_called_once_with({"op": "profile", "scene": vars(self.scenes["main"])})
+
+    def test_session_settings_missing_profiles_and_reserved_names(self):
+        self.scenes["off"] = Scene.solid("#445566")
+        defaults = {"lock": "off", "unlock": "restore"}
+        self.assertEqual(Settings.parse({}, self.scenes).session, defaults)
+        for bad in ("profile:missing", "unknown", []):
+            settings = Settings.parse({"session": {"lock": bad, "unlock": bad}}, self.scenes)
+            self.assertEqual(settings.session, defaults)
+        settings = Settings.parse({"session": {"lock": "profile:off"}}, self.scenes)
+        self.assertEqual(settings.session_profile(settings.session["lock"]), "off")
+
+    def test_native_session_window_only_handles_lock_and_unlock(self):
+        from ctypes import wintypes
+        from andrewsha_light.windows.focus import _SessionWindow
+        events = []
+        with (patch("win32ts.WTSRegisterSessionNotification") as register,
+              patch("win32ts.WTSUnRegisterSessionNotification") as unregister):
+            window = _SessionWindow(events.append, lambda: events.append("wake"))
+            hwnd = window.hwnd
+            try:
+                register.assert_called_once_with(hwnd, 0)
+                message = wintypes.MSG()
+                message.message = 0x02B1
+                for message.wParam in (7, 8):
+                    window.nativeEvent(b"windows_generic_MSG", ctypes.addressof(message))
+                message.message = win32con.WM_POWERBROADCAST
+                message.wParam = win32con.PBT_APMRESUMEAUTOMATIC
+                with patch("PySide6.QtWidgets.QWidget.nativeEvent", return_value=(False, 0)):
+                    window.nativeEvent(b"windows_generic_MSG", ctypes.addressof(message))
+                self.assertEqual(events, [True, False, "wake"])
+            finally:
+                window.unregister()
+            unregister.assert_called_once_with(hwnd)
 
     @patch("andrewsha_light.ui.tray.idle_seconds", return_value=0)
     def test_idle_timeout_restores_applied_edits_without_changing_boot(self, idle):

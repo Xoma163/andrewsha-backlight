@@ -11,7 +11,9 @@
 - **[Windows x64](tools/README.windows.md):** распакуй ZIP, запусти `install-service.bat`, затем `andrewsha-light-editor.exe`. Для ОЗУ нужен [PawnIO](https://pawnio.eu/).
 - **[macOS 14+](MACOS.md):** распакуй [ZIP для Apple Silicon и Intel](https://github.com/Xoma163/andrewsha-backlight/releases/latest/download/andrewsha-light-macos-universal.zip), перенеси `andrewsha-light.app` в «Программы» и открой.
 
-Выдели светодиоды, выбери цвет или эффект и нажми **Применить**. Для автопрофилей оставь редактор в трее или строке меню.
+Выдели светодиоды, выбери цвет или эффект и нажми **Применить**.
+В **Настройки → События** выбери действия при блокировке, разблокировке, засыпании, пробуждении и выключении.
+Для блокировки, разблокировки и автопрофилей оставь редактор в трее или строке меню.
 
 [Подсветка в Dota 2](tools/README.windows.md#dota-2) · Обновления: **Настройки → О программе**.
 

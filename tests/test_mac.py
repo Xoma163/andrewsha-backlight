@@ -25,13 +25,14 @@ class MacTest(unittest.TestCase):
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import andrewsha_light.platforms as platforms
 platforms.MAC = True
 from PySide6.QtWidgets import QApplication
 from andrewsha_light.core.automation import Settings
 from andrewsha_light.core.profiles import Scene
 from andrewsha_light.macos.controller import controller
+from andrewsha_light.macos.session import ForegroundWatcher
 from andrewsha_light.ui.app import Editor, EffectsDialog
 from andrewsha_light.ui.tray import RulesPage, SettingsDialog, Library
 assert 'andrewsha_light.hardware.memory' not in sys.modules
@@ -61,13 +62,44 @@ with TemporaryDirectory() as folder:
     rules = RulesPage(editor, library.settings, [])
     with patch('andrewsha_light.ui.settings_ui.shortcut', return_value=Path(folder)/'dummy.plist'):
         dialog = SettingsDialog(editor, library, rules, None)
+        assert [dialog.nav.item(i).text() for i in range(dialog.nav.count())] == [
+            'Общие', 'Устройства', 'События', 'Профили', 'Автопрофили', 'О программе']
         assert set(dialog.fps) == {'keyboard'} and dialog.all_button.isHidden()
+        assert dialog.session['lock'].currentData() == 'off'
+        assert dialog.session['unlock'].currentData() == 'restore'
+        assert dialog.session['wake'].currentData() == 'restore'
+        assert dialog.session['shutdown'].currentData() == 'off'
+        wake = dialog.session['wake']
+        wake.setCurrentIndex(wake.findData('profile:other'))
+        combo = dialog.session['lock']
+        combo.setCurrentIndex(combo.findData('profile:other'))
+        assert library.settings.session['lock'] == 'off'
         dialog.fps['keyboard'].setCurrentIndex(dialog.fps['keyboard'].findData(120))
         dialog.collect()
+        assert library.settings.session == {'lock': 'profile:other', 'unlock': 'restore'}
+        assert library.settings.power == {'wake': 'profile:other'}
+        dialog.reload()
+        assert combo.currentData() == 'profile:other'
+        assert wake.currentData() == 'profile:other'
         assert library.settings.output.fps == {'keyboard': 120, 'case': 30, 'memory': 15, 'monitor': 60}
         assert set(dialog.devices) == {'keyboard'} and not dialog.lengths
         assert library.settings.output.devices == {'keyboard': True, 'monitor': False, 'case': False, 'memory': False}
         assert library.settings.lengths == settings.lengths
+    with patch.dict(sys.modules, AppKit=Mock(), Foundation=Mock()):
+        center = sys.modules['Foundation'].NSDistributedNotificationCenter.defaultCenter.return_value
+        callbacks = {}
+        def listen(event, obj, queue, callback):
+            callbacks[event] = callback
+            return event
+        center.addObserverForName_object_queue_usingBlock_.side_effect = listen
+        watcher = ForegroundWatcher(editor)
+        events = []
+        watcher.lock_changed.connect(events.append)
+        callbacks['com.apple.screenIsLocked'](None)
+        callbacks['com.apple.screenIsUnlocked'](None)
+        assert events == [True, False]
+        watcher.close()
+        assert [c.args[0] for c in center.removeObserver_.call_args_list] == list(callbacks)
 """
         subprocess.run([sys.executable, "-c", script], check=True, timeout=30,
                        env=dict(os.environ, QT_QPA_PLATFORM="offscreen"))

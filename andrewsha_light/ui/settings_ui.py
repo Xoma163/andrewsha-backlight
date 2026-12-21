@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import EDITOR_TITLE, __version__
-from ..core.automation import DEFAULT_FPS, FPS_CHOICES
+from ..core.automation import DEFAULT_FPS, FPS_CHOICES, POWER_DEFAULTS, SESSION_DEFAULTS
 from ..core.profiles import JARGB, MAX_LEDS, profile_data, profile_names
 from ..core.storage import write_json
 from ..platforms import MAC, MAC_DEVICES
@@ -163,10 +163,11 @@ class SettingsDialog(QDialog):
         self.lengths = {}
         self.states = {}
         self.general_page(self.page("Общие"))
-        self.page("Автопрофили").addWidget(rules)
-        self.power_page(self.page("Питание"))
+        self.devices_index = self.stack.count()
         self.device_page(self.page("Устройства"))
+        self.power_page(self.page("События"))
         self.library_page(self.page("Профили"))
+        self.page("Автопрофили").addWidget(rules)
         if not MAC:
             from .dota_ui import DotaPage
             self.dota_index = self.stack.count()
@@ -196,7 +197,7 @@ class SettingsDialog(QDialog):
         return layout
 
     def show_page(self, index):
-        if index != 3:
+        if index != self.devices_index:
             self.stop_test()
         self.stack.setCurrentIndex(index)
         if not MAC:
@@ -208,9 +209,9 @@ class SettingsDialog(QDialog):
                 self.dota.update_heroes()
                 self.dota.preview_profile()
                 self.dota.timer.start(1000)
-        if index in (3, self.about_index):
+        if index in (self.devices_index, self.about_index):
             self.refresh_status()
-        if index == 3:
+        if index == self.devices_index:
             self.status_timer.start(1000)
         else:
             self.status_timer.stop()
@@ -243,7 +244,7 @@ class SettingsDialog(QDialog):
                          "для анимации, автопрофилей и восстановления после сна.")
         else:
             note(layout, "Служба Windows управляет подсветкой независимо от редактора. "
-                         "Для автопрофилей и гашения при бездействии оставь редактор в трее.")
+                         "Для автопрофилей, блокировки и гашения при бездействии оставь редактор в трее.")
         layout.addSpacing(8)
         layout.addWidget(label("Предпросмотр", "tag"))
         self.check(layout, "live", "Сразу показывать изменения на устройствах")
@@ -252,8 +253,29 @@ class SettingsDialog(QDialog):
         layout.addStretch()
 
     def power_page(self, layout):
-        layout.setSpacing(7)
+        layout.setSpacing(5)
         self.check(layout, "enabled", "Включить подсветку")
+        self.session = {}
+        header = row(layout)
+        header.addWidget(label("Событие", "tag"), 1)
+        header.addWidget(label("Действие", "tag"), 1)
+        for event, title in (
+            ("lock", "Блокировка экрана"),
+            ("unlock", "Разблокировка экрана"),
+            ("sleep", "Переход в сон" if MAC else "Сон или гибернация"),
+            ("wake", "Пробуждение"),
+            ("shutdown", "Выход или выключение" if MAC else "Выключение или перезагрузка"),
+        ):
+            line = row(layout)
+            line.addWidget(label(title), 1)
+            combo = ComboBox(flexible=True)
+            combo.setAccessibleName(title)
+            line.addWidget(combo, 1)
+            self.session[event] = combo
+        note(layout, "«Вернуть по умолчанию» включает основной профиль. «Вернуть прежнюю подсветку» "
+                     "восстанавливает и применённые правки.")
+        self.repeat = number_row(layout, "Повтор после запуска и пробуждения", 0, 60, " с")
+        self.repeat.setSpecialValueText("Без повтора")
         layout.addWidget(label("Бездействие", "tag"))
         self.check(layout, "idle_enabled", "Автоматически гасить подсветку").toggled.connect(self.update_idle)
         screen = self.check(layout, "idle_screen", "Вместо таймера гасить только клавиатуру при выключении экрана")
@@ -263,17 +285,8 @@ class SettingsDialog(QDialog):
         idle_layout.setContentsMargins(0, 0, 0, 0)
         self.idle_minutes = number_row(idle_layout, "Гасить все устройства через", 1, 1440, " мин")
         layout.addWidget(self.idle_row)
-        note(layout, "Работает, пока редактор запущен. Подсветка вернётся при вводе или включении экрана.")
-        layout.addWidget(label("Выключение подсветки", "tag"))
-        self.check(layout, "off_sleep", "Гасить перед сном" if MAC else "Гасить перед сном и гибернацией")
-        self.check(layout, "off_shutdown", "Гасить при выходе из учётной записи и выключении" if MAC
-                   else "Гасить перед выключением и перезагрузкой")
-        layout.addWidget(label("Пробуждение", "tag"))
-        self.check(layout, "restore", "Восстанавливать подсветку после пробуждения")
-        self.repeat = number_row(layout, "Повторно применить через", 0, 60, " с")
-        self.repeat.setSpecialValueText("Без повтора")
-        note(layout, "Первый кадр отправляется сразу. Повтор помогает устройствам, которые включаются позже. "
-                     "Задержка повтора действует также при старте контроллера.")
+        note(layout, "Для обработки событий оставь приложение в строке меню." if MAC else
+             "Для блокировки, разблокировки и бездействия оставь редактор в трее.")
         layout.addStretch()
 
     def update_idle(self):
@@ -487,6 +500,17 @@ class SettingsDialog(QDialog):
             owner = settings if hasattr(settings, key) else settings.output
             field.setChecked(getattr(owner, key))
         self.repeat.setValue(settings.output.repeat_seconds)
+        actions = settings.session | settings.power_actions()
+        for event, combo in self.session.items():
+            combo.clear()
+            combo.addItem("Ничего не делать", "keep")
+            combo.addItem("Вернуть по умолчанию", "default")
+            combo.addItem("Выключить", "off")
+            if event in ("unlock", "wake"):
+                combo.addItem("Вернуть прежнюю подсветку", "restore")
+            for name in profile_names(self.library.scenes):
+                combo.addItem(f"Профиль: {name}", "profile:" + name)
+            combo.setCurrentIndex(combo.findData(actions[event]))
         self.idle_minutes.setValue(settings.idle_minutes)
         self.update_idle()
         self.set_fps(settings.output.fps)
@@ -509,6 +533,8 @@ class SettingsDialog(QDialog):
             owner = settings if hasattr(settings, key) else settings.output
             setattr(owner, key, field.isChecked())
         settings.output.repeat_seconds = self.repeat.value()
+        settings.session = {key: self.session[key].currentData() for key in SESSION_DEFAULTS}
+        settings.set_power_actions({key: self.session[key].currentData() for key in POWER_DEFAULTS})
         settings.idle_minutes = self.idle_minutes.value()
         settings.output.fps.update({key: combo.itemData(combo.currentIndex()) for key, combo in self.fps.items()})
         settings.output.devices.update({k: f.isChecked() for k, f in self.devices.items()})

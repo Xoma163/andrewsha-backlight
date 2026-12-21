@@ -76,6 +76,8 @@ def foreground():
 
 class ForegroundWatcher(QObject):
     changed = Signal(str)
+    lock_changed = Signal(bool)
+    resumed = Signal()
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -86,7 +88,7 @@ class ForegroundWatcher(QObject):
             NSWorkspaceWillPowerOffNotification,
             NSWorkspaceWillSleepNotification,
         )
-        from Foundation import NSOperationQueue
+        from Foundation import NSDistributedNotificationCenter, NSOperationQueue
 
         self.workspace = NSWorkspace.sharedWorkspace()
         self.center = self.workspace.notificationCenter()
@@ -95,6 +97,14 @@ class ForegroundWatcher(QObject):
         self.timer.setInterval(180)
         self.timer.timeout.connect(self.sample)
         self.observers = []
+        distributed = NSDistributedNotificationCenter.defaultCenter()
+        for event, callback in (
+            ("com.apple.screenIsLocked", self._locked),
+            ("com.apple.screenIsUnlocked", self._unlocked),
+        ):
+            token = distributed.addObserverForName_object_queue_usingBlock_(
+                event, None, NSOperationQueue.mainQueue(), callback)
+            self.observers.append((distributed, token))
         for event, callback in (
             (NSWorkspaceDidActivateApplicationNotification, self._activated),
             (NSWorkspaceWillSleepNotification, self._sleep),
@@ -103,7 +113,13 @@ class ForegroundWatcher(QObject):
         ):
             token = self.center.addObserverForName_object_queue_usingBlock_(
                 event, None, NSOperationQueue.mainQueue(), callback)
-            self.observers.append(token)
+            self.observers.append((self.center, token))
+
+    def _locked(self, notification):
+        self.lock_changed.emit(True)
+
+    def _unlocked(self, notification):
+        self.lock_changed.emit(False)
 
     def _activated(self, notification):
         self.timer.start()
@@ -120,6 +136,7 @@ class ForegroundWatcher(QObject):
 
     def _wake(self, notification):
         self._power(controller.wake)
+        self.resumed.emit()
         self.timer.start()
 
     def _shutdown(self, notification):
@@ -132,6 +149,6 @@ class ForegroundWatcher(QObject):
 
     def close(self):
         self.timer.stop()
-        for token in self.observers:
-            self.center.removeObserver_(token)
+        for center, token in self.observers:
+            center.removeObserver_(token)
         self.observers.clear()

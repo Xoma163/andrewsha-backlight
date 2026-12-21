@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import EDITOR_TITLE
-from ..core.automation import DEFAULT_FPS, Settings
+from ..core.automation import DEFAULT_FPS, POWER_DEFAULTS, SESSION_DEFAULTS, Settings
 from ..core.effects import animate
 from ..core.keymap import LABELS
 from ..core.profiles import (
@@ -1212,18 +1212,26 @@ class Editor(QWidget):
             settings.default = new_name or ("main" if "main" in updated else next(iter(updated)))
         affected = [exe for exe, profile in settings.rules.items() if profile == old]
         heroes = [hero for hero, profile in settings.dota.heroes.items() if profile == old]
+        power = settings.power_actions()
+        events = [key for key, action in (settings.session | power).items() if action == "profile:" + old]
         if new_name is None:
             msg = f"Удалить профиль «{old}»? Откроется «{settings.default}»."
             if affected:
                 msg += f"\nБудут удалены привязки приложений: {len(affected)}."
             if heroes:
                 msg += f"\nБудут удалены привязки героев Dota 2: {len(heroes)}."
+            if events:
+                msg += f"\nДля связанных событий вернутся стандартные действия: {len(events)}."
             if self.dirty:
                 msg += "\nНесохранённые изменения будут потеряны."
             if QMessageBox.question(self, "Удаление профиля", msg,
                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                     QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                 return
+        for values, defaults in ((settings.session, SESSION_DEFAULTS), (power, POWER_DEFAULTS)):
+            for event in values.keys() & set(events):
+                values[event] = "profile:" + new_name if new_name else defaults[event]
+        settings.set_power_actions(power)
         for mapping, keys in ((settings.rules, affected), (settings.dota.heroes, heroes)):
             for key in keys:
                 if new_name is None:
