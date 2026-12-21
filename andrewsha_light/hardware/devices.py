@@ -38,6 +38,18 @@ class Endpoint:
             raise OSError(f"{self.label}: найдено интерфейсов: {len(paths)}, нужен один")
         return paths[0]
 
+    def open(self):
+        path = self.locate()
+        dev = hid.device()
+        try:
+            dev.open_path(path)
+        except OSError as e:
+            if not MAC:
+                raise
+            from ..macos.usb import open_failure
+            raise OSError(f"{self.label}: {open_failure()}") from e
+        return dev
+
 
 RAZER = Endpoint("BlackWidow V4", 0x1532, 0x0287, 3, 1, 0, "Razer BlackWidow V4")
 MSI = Endpoint("MSI Mystic Light", 0x0DB0, 0x0076, 0, 0xFF00, 1, "MYSTIC LIGHT")
@@ -139,9 +151,7 @@ class KeyboardStream:
         try:
             frames = keyboard_reports(scene)
             if self.dev is None:
-                path = RAZER.locate()
-                self.dev = hid.device()
-                self.dev.open_path(path)
+                self.dev = RAZER.open()
             # A full first frame initializes every row, including the padding.
             # Only compare against a frame whose final apply report succeeded.
             rows = frames[:-1]
@@ -165,9 +175,7 @@ def apply_scene(endpoint: Endpoint, scene: Scene, *, check_direct=True):
         _check_board()
     else:
         raise ValueError("Неизвестное устройство")
-    path = endpoint.locate()
-    dev = hid.device()
-    dev.open_path(path)
+    dev = endpoint.open()
     try:
         if endpoint == MSI and check_direct:
             _ensure_direct(dev, scene)

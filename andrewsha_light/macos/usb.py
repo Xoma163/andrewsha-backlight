@@ -1,6 +1,7 @@
 """Darwin-specific preflight. Never seize the keyboard."""
 
 import ctypes as ct
+import re
 from functools import lru_cache
 
 import hid
@@ -29,6 +30,33 @@ def prepare_hid():
             raise OSError("HIDAPI не подтвердил совместный доступ к USB.")
     except AttributeError as e:
         raise OSError("Нет поддержки совместного доступа HIDAPI. Открытие отменено.") from e
+
+
+def open_failure():
+    # Read immediately: the next hid_init (including enumeration) clears this error.
+    # Only expose the IOKit code, never a path or a raw device identifier.
+    try:
+        error = _library().hid_error
+        error.argtypes = (ct.c_void_p,)
+        error.restype = ct.c_wchar_p
+        detail = error(None) or ""
+    except (AttributeError, OSError, UnicodeError):
+        detail = ""
+    match = re.search(r"\(0x([0-9a-fA-F]{8})\)", detail)
+    if not match:
+        if "mach entry not found" in detail:
+            return "После обнаружения USB-интерфейс исчез. Переподключи клавиатуру."
+        return "Не удалось открыть USB-интерфейс. Проверь «Мониторинг ввода» и закрой другие программы подсветки."
+    code = int(match[1], 16)
+    if code in (0xE00002C1, 0xE00002E2):
+        hint = "macOS отказала в доступе. Проверь «Мониторинг ввода» для andrewsha-light.app и перезапусти приложение."
+    elif code in (0xE00002C5, 0xE00002D5):
+        hint = "USB-интерфейс занят. Закрой другие программы управления клавиатурой."
+    elif code in (0xE00002C0, 0xE00002D9):
+        hint = "Клавиатура отключилась. Переподключи её к Mac."
+    else:
+        hint = "Не удалось открыть USB-интерфейс."
+    return f"{hint} (IOKit 0x{code:08X})"
 
 
 def diagnose():

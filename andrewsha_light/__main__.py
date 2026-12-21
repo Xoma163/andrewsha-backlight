@@ -55,6 +55,7 @@ def main(enable_tray=True):
                 logging.basicConfig(level=logging.INFO, handlers=[
                     RotatingFileHandler(folder / "controller.log", maxBytes=250000, backupCount=2, encoding="utf-8")
                 ])
+                logging.info("macOS controller started; build=%s", BUILD)
                 worker.start()
                 QLocalServer.removeServer(name)
             controller = Controller(editor)

@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 from andrewsha_light.core.automation import OutputOptions, Settings
 from andrewsha_light.core.profiles import Scene, profile_data
 from andrewsha_light.core.storage import load_profiles, write_json
-from andrewsha_light.hardware.devices import RAZER, Endpoint
+from andrewsha_light.hardware.devices import RAZER, Endpoint, KeyboardStream, apply_scene
 from andrewsha_light.macos import usb as mac_hid
 from andrewsha_light.macos.controller import MacController
 from andrewsha_light.macos.session import set_startup
@@ -124,6 +124,42 @@ with TemporaryDirectory() as folder:
                 RAZER.locate()
             lib.return_value.hid_darwin_set_open_exclusive.assert_called_with(0)
             enum.assert_not_called()
+
+    def test_mac_open_failure_reports_iokit_and_retries_without_cached_handle(self):
+        scene = Scene.solid("#004455")
+        stream = KeyboardStream()
+        with (patch("andrewsha_light.hardware.devices.MAC", True),
+              patch.object(Endpoint, "locate", return_value=b"dummy"),
+              patch.object(mac_hid, "_library") as lib,
+              patch.object(mac_hid.hid, "device") as device):
+            dev = device.return_value
+            dev.open_path.side_effect = [OSError("open failed"), OSError("open failed"), None]
+            lib.return_value.hid_error.side_effect = [
+                "hid_open_path: failed to open IOHIDDevice from mach entry: (0xE00002E2) not permitted",
+                "hid_open_path: failed to open IOHIDDevice from mach entry: (0xE00002C5) exclusive access",
+            ]
+            with self.assertRaisesRegex(OSError, "Мониторинг ввода.*0xE00002E2"):
+                apply_scene(RAZER, scene)
+            lib.return_value.hid_error.assert_called_once_with(None)
+            with self.assertRaisesRegex(OSError, "занят.*0xE00002C5"):
+                stream.frame(scene)
+            self.assertIsNone(stream.dev)
+            dev.send_feature_report.assert_not_called()
+            dev.send_feature_report.side_effect = len
+            self.assertTrue(stream.frame(scene))
+            self.assertEqual(dev.send_feature_report.call_count, 9)
+            stream.close()
+
+    def test_mac_open_failure_does_not_expose_raw_details(self):
+        with patch.object(mac_hid, "_library") as lib:
+            lib.return_value.hid_error.return_value = "device mach entry not found: private-path"
+            self.assertIn("исчез", mac_hid.open_failure())
+            lib.return_value.hid_error.return_value = "private-path (0xE00002BC)"
+            detail = mac_hid.open_failure()
+            self.assertIn("0xE00002BC", detail)
+            self.assertNotIn("private-path", detail)
+            lib.return_value.hid_error.return_value = None
+            self.assertIn("Не удалось открыть", mac_hid.open_failure())
 
     def test_seed_preserves_existing_files_and_hidden_colors(self):
         with TemporaryDirectory() as tmp:
