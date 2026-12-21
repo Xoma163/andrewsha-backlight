@@ -25,6 +25,8 @@ def device_status(status, key):
         return "Отключено", muted, "Управление выключено в настройках."
     if status.get("sleeping"):
         return "Сон", muted, ""
+    if key == "keyboard" and status.get("keyboard_pending"):
+        return "Подключение…", "#e8bb6c", "После переключения KVM клавиатуре нужно 350 мс на подключение."
     error = status.get("errors", {}).get(key)
     if error:
         return "Ошибка подключения", "#ff929e", f"{error}\n{HINTS[key]}"

@@ -92,6 +92,7 @@ class Engine:
         self.retry = {}
         self.next_frame = {}
         self.keyboard_events = deque(maxlen=1)
+        self.keyboard_ready_at = None
         self.reapply_at = self.epoch if path else None
         self.second_pass = True
 
@@ -134,6 +135,8 @@ class Engine:
             self.test_until = start + 10
             for d in self.test_devices:
                 self.sent[d].clear()
+                if d == "keyboard" and self.keyboard_ready_at is not None:
+                    continue
                 self.next_frame[d] = start + 1 / fps
         self.wake.set()
         return {"errors": {d: self.errors[d] for d in changed if d in self.errors}}
@@ -145,9 +148,14 @@ class Engine:
 
     def keyboard_event(self, present):
         # Never block Windows' device callback on a HID transfer or the SMBus lock.
-        if not self.sleeping and not self.stopping and self.options.devices["keyboard"]:
+        if not self.sleeping and not self.stopping and "keyboard" in self.outputs and self.options.devices["keyboard"]:
             self.keyboard_events.append(present)
             self.wake.set()
+
+    @property
+    def keyboard_pending(self):
+        # A notification can arrive during an IPC write, before the next scheduler tick.
+        return bool(self.keyboard_events) or self.keyboard_ready_at is not None
 
     def _handle_keyboard_event(self, now):
         if not self.keyboard_events:
@@ -160,12 +168,14 @@ class Engine:
         self.drop_test_device("keyboard")
         self.next_frame.pop("keyboard", None)
         self.retry.pop("keyboard", None)
+        self.connected.discard("keyboard")
         if present:
-            # Let the KVM finish enumeration. The worker uses the latest scene at send time.
-            self.retry["keyboard"] = (now + 0.35, 0.5)
+            # Unlike error backoff, enumeration cannot be bypassed by an explicit write.
+            self.keyboard_ready_at = now + 0.35
+            self.errors.pop("keyboard", None)
             logging.info("BlackWidow connected; scheduling lighting restore")
         else:
-            self.connected.discard("keyboard")
+            self.keyboard_ready_at = None
             self.errors["keyboard"] = "Клавиатура отключена"
             logging.info("BlackWidow disconnected")
 
@@ -234,9 +244,15 @@ class Engine:
         for device in devices:
             if device in self.pending or device not in self.outputs or not self.options.devices[device]:
                 continue
-            if not animation:
-                self.sent[device].clear()
+            if device == "keyboard":
+                # The notification may race the scheduler or an IPC request. Keep only
+                # the current scene; the first eligible write consumes the KVM deadline.
+                if self.keyboard_events or (self.keyboard_ready_at is not None and now < self.keyboard_ready_at):
+                    continue
+                self.keyboard_ready_at = None
             testing = device in self.test_devices
+            if not animation and not testing:
+                self.sent[device].clear()
             source = final if final is not None else (self.sample if testing else self.scene)
             streaming = final is None and source.animated(device)
             if streaming:
@@ -264,6 +280,7 @@ class Engine:
             if msg == {"op": "status"}:
                 rates = {d: self._sent_fps(d) for d in self.outputs}
                 return {"errors": self.errors.copy(), "sleeping": self.sleeping,
+                        "keyboard_pending": self.keyboard_pending,
                         "sent_fps": rates, "test_devices": sorted(self.test_devices),
                         "test_fps": self.test_fps, "last_test": self.last_test.copy(),
                         "keyboard_sent_fps": rates.get("keyboard"),
@@ -271,6 +288,7 @@ class Engine:
                         "connected": sorted(self.connected), "output": asdict(self.options)}
             if self.sleeping or self.stopping:
                 raise RuntimeError("Служба приостанавливает работу")
+            self._handle_keyboard_event(monotonic())
             if msg.get("op") == "device" and msg.keys() == {"op", "device", "test_fps"}:
                 return self._test(msg["device"], msg["test_fps"], monotonic())
             scene = decode(msg["scene"])
@@ -300,6 +318,7 @@ class Engine:
                     self.power = power
                     if not options.devices["keyboard"]:
                         self.keyboard_events.clear()
+                        self.keyboard_ready_at = None
                     if self.monitor is not None and not options.devices["monitor"]:
                         self.monitor.close()
                     for device, enabled in options.devices.items():
@@ -344,6 +363,8 @@ class Engine:
             self._write(devices, now)
             self.wake.set()
             reply = {"errors": {d: self.errors[d] for d in devices if d in self.errors}}
+            if "keyboard" in devices and self.keyboard_pending:
+                reply["keyboard_pending"] = True
             if "power" in msg:
                 reply["power_ready"] = True
             return reply
@@ -353,6 +374,7 @@ class Engine:
             self.sleeping = True
             self.stopping |= shutdown
             self.wake.set()
+            self._handle_keyboard_event(monotonic())
             self._drain(self.pending)
             self.next_frame.clear()
             self._cancel_test()
@@ -371,9 +393,11 @@ class Engine:
             self._write(DEVICE_ZONES, monotonic(), final=final_frame(frame))
             logging.info("Power event: %s; errors=%s", event, list(self.errors))
 
-    def resume(self):
+    def resume(self, *, critical=False):
         with self.lock:
-            if self.stopping:
+            # Windows can send two resume notifications for the same suspend.
+            # Critical resume may arrive without any preceding suspend notice.
+            if self.stopping or not (self.sleeping or critical):
                 return
             self.sleeping = False
             self.retry.clear()
@@ -401,11 +425,15 @@ class Engine:
             self.reapply_at = now + delay if self.second_pass and delay else None
             self.second_pass = False
             logging.info("Restore complete; errors=%s", list(self.errors))
+        if self.keyboard_ready_at is not None and now >= self.keyboard_ready_at:
+            self._write(("keyboard",), now, background=True)
         self._write([d for d, (t, _) in self.retry.items() if now >= t], now, background=True)
         self._write([d for d, t in self.next_frame.items() if now >= t], now,
                     animation=True, background=True)
         deadlines = [t for d, (t, _) in self.retry.items() if d not in self.pending]
         deadlines.extend(t for d, t in self.next_frame.items() if d not in self.pending)
+        if self.keyboard_ready_at is not None:
+            deadlines.append(self.keyboard_ready_at)
         if self.test_until is not None:
             deadlines.append(self.test_until)
         if self.reapply_at is not None:

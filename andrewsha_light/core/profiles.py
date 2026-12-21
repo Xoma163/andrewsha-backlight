@@ -250,6 +250,10 @@ def import_orp(path: Path) -> Scene:
     return Scene.from_saved(zones, dict.fromkeys(DEVICE_ZONES.keys() - {"monitor"}, 100))
 
 
+def valid_profile_name(name):
+    return isinstance(name, str) and bool(name.strip()) and len(name) <= 48 and all(ord(ch) >= 32 for ch in name)
+
+
 def parse_profiles(obj):
     if not isinstance(obj, dict) or obj.get("version") not in (1, 2, 3) or not obj.get("scenes"):
         raise ValueError("Неизвестный формат профилей")
@@ -257,7 +261,7 @@ def parse_profiles(obj):
         raise ValueError("Некорректный список профилей")
     scenes = {}
     for name, entry in obj["scenes"].items():
-        if not name.strip() or len(name) > 48 or any(ord(ch) < 32 for ch in name):
+        if not valid_profile_name(name):
             raise ValueError("Некорректное имя профиля")
         levels = entry["brightness"]
         if obj["version"] == 1:
@@ -273,6 +277,8 @@ def parse_profiles(obj):
 
 
 def profile_data(scenes):
-    for scene in scenes.values():
+    for name, scene in scenes.items():
+        if not valid_profile_name(name):
+            raise ValueError("Некорректное имя профиля")
         scene.validate()
     return {"version": 3, "scenes": {k: vars(v) for k, v in scenes.items()}}

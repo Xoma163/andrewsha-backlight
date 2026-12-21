@@ -171,6 +171,27 @@ class MatchTests(unittest.TestCase):
             self.assertEqual(frame.colors["keys"][KEYS[key]], "#ffffff")
         self.assertEqual(hero, original)
 
+    def test_stun_and_hex_block_only_ready_non_castable_spells_and_items(self):
+        profile = Scene.solid("#ffffff")
+        for flag in ("stunned", "hexed"):
+            with self.subTest(flag=flag):
+                data = packet()
+                data["hero"][flag] = True
+                data["abilities"]["ability2"].update(level=1, can_cast=True)
+                data["items"]["slot1"] = {"name": "item_force_staff", "cooldown": 0}
+                data["items"]["slot2"].update(cooldown=0, can_cast=True)
+                frame = overlay(profile, parse_match(data), DEFAULT_KEYS)
+                for key in "QX":
+                    self.assertEqual(frame.colors["keys"][KEYS[key]], "#ff1010")
+                for key in "WV":
+                    self.assertEqual(frame.colors["keys"][KEYS[key]], "#0f0f0f")
+                for key in "ECZ":
+                    self.assertEqual(frame.colors["keys"][KEYS[key]], "#ffffff")
+                data["hero"].update(silenced=True, muted=True)
+                frame = overlay(profile, parse_match(data), DEFAULT_KEYS)
+                for key in "EWCV":
+                    self.assertEqual(frame.colors["keys"][KEYS[key]], "#ff1010")
+
     def test_cooldown_does_not_follow_an_item_replacement_or_new_match(self):
         data = packet()
         old = parse_match(data)
@@ -283,6 +304,13 @@ class GsiTests(unittest.TestCase):
             send.reset_mock()
             ctrl.update_dota()
             send.assert_not_called()
+            with patch.object(ctrl, "dispatch") as delayed:
+                ctrl.foreground("other.exe")
+                ctrl.update_dota()
+                self.assertFalse(ctrl.dota_timer.isActive())
+                delayed.call_args.args[1](RuntimeError("offline"))
+                self.assertTrue(ctrl.dota_timer.isActive())
+                ctrl.dota_retry = 0
             ctrl.foreground("other.exe")
             self.assertEqual(engine.scene.colors["keys"][KEYS["Z"]], "#ffaa00")
             ctrl.foreground("dota2.exe")

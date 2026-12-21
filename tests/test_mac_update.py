@@ -12,6 +12,21 @@ from andrewsha_light.macos.update import APP, extract_app
 
 
 class MacUpdateTest(unittest.TestCase):
+    def test_editor_acknowledges_only_sibling_update_workspace(self):
+        from andrewsha_light.__main__ import confirm_mac_update
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            work = root / ".light-update-sample-ready"
+            work.mkdir()
+            exe = root / APP / "Contents/MacOS/andrewsha-light"
+            with patch.object(sys, "executable", str(exe)):
+                for name in (folder, ".light-update-ignored/../.light-update-sample-ready", work.name):
+                    with patch.object(sys, "argv", [str(exe), "--update-ready", name]):
+                        confirm_mac_update()
+                    self.assertFalse((root / "started").exists())
+                    self.assertEqual((work / "started").exists(), name == work.name)
+
     def test_only_installed_apps_can_update(self):
         with patch.object(updates, "MAC", True), patch.object(sys, "frozen", True, create=True):
             for folder in ("Applications", "Downloads"):

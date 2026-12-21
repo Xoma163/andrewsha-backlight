@@ -21,14 +21,16 @@ function Update-Controller {
     $folder = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'andrewsha-light\service'
     $manifest = "$root\tools\controller.sha256"
     if ((Get-FileHash -LiteralPath $manifest).Hash -ne $ManifestHash) { throw 'Список файлов службы изменился.' }
-    if ($registered.PathName -ne "`"$folder\$serviceExe`" --service") {
+    $legacy = "$folder\andrewsha-light-controller.exe"
+    $migrate = $registered.PathName -in @($legacy, "`"$legacy`"")
+    if (!$migrate -and $registered.PathName -ne "`"$folder\$serviceExe`" --service") {
         throw 'Служба указывает на другую установку.'
     }
     foreach ($line in Get-Content -LiteralPath $manifest -Encoding ASCII) {
         if ($line -notmatch '^([a-f0-9]{64})  (andrewsha-light-controller-service\.exe|_internal/[\w./-]+)$' -or
             $line.Contains('..')) { throw 'Некорректный список файлов службы.' }
         $path = Join-Path $folder $Matches[2]
-        if (!(Test-Path -LiteralPath $path -PathType Leaf) -or (Get-FileHash -LiteralPath $path).Hash -ne $Matches[1]) {
+        if ($migrate -or !(Test-Path -LiteralPath $path -PathType Leaf) -or (Get-FileHash -LiteralPath $path).Hash -ne $Matches[1]) {
             & "$PSHOME\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$root\tools\install.ps1" `
                 -Action Update -ManifestHash $ManifestHash
             if ($LASTEXITCODE) { throw 'Не удалось обновить службу. Проверь права администратора.' }
@@ -38,7 +40,9 @@ function Update-Controller {
 }
 
 function Install-Package {
+    $missingReadme = !(Test-Path -LiteralPath "$root\README.md")
     foreach ($path in @($PSScriptRoot, $stage, $root, "$root\tools", "$root\_internal") + $parts.ForEach({"$root\$_"})) {
+        if ($missingReadme -and $path -eq "$root\README.md") { continue }
         if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw 'Вместо файла или папки обнаружена ссылка.'
         }
@@ -49,7 +53,9 @@ function Install-Package {
     New-Item -ItemType Directory -Path "$previous\tools" | Out-Null
     try {
         foreach ($part in $parts) {
-            Move-Item -LiteralPath "$root\$part" -Destination "$previous\$part"
+            if ($part -ne 'README.md' -or !$missingReadme) {
+                Move-Item -LiteralPath "$root\$part" -Destination "$previous\$part"
+            }
             Move-Item -LiteralPath "$stage\$part" -Destination "$root\$part"
         }
         # Test imports and build identity without opening profiles, IPC or hardware.
@@ -63,6 +69,9 @@ function Install-Package {
         Update-Controller
     } catch {
         foreach ($part in $parts) {
+            if ($part -eq 'README.md' -and $missingReadme -and !(Test-Path -LiteralPath "$stage\$part")) {
+                Move-Item -LiteralPath "$root\$part" -Destination "$stage\$part"
+            }
             if (Test-Path -LiteralPath "$previous\$part") {
                 if (Test-Path -LiteralPath "$root\$part") {
                     Move-Item -LiteralPath "$root\$part" -Destination "$stage\$part"

@@ -30,6 +30,7 @@ $root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'andrewsha-ligh
 $service = Join-Path $root 'service'
 $controller = Join-Path $service $exe
 $command = "`"$controller`" --service"
+$oldExe = $exe
 $registered = Get-CimInstance Win32_Service -Filter "Name='$name'"
 
 function Assert-PlainPath($path) {
@@ -49,8 +50,9 @@ Assert-PlainPath $root
 Assert-PlainPath $service
 if ($registered) {
     $legacy = Join-Path $service 'andrewsha-light-controller.exe'
-    if ($Action -ne 'Update' -and $registered.PathName -in @($legacy, "`"$legacy`"")) {
-        $exe = Split-Path $legacy -Leaf
+    if ($registered.PathName -in @($legacy, "`"$legacy`"")) {
+        $oldExe = Split-Path $legacy -Leaf
+        if ($Action -eq 'Uninstall') { $exe = $oldExe }
     } elseif ($registered.PathName -ne $command) {
         throw 'Служба AndrewshaLight указывает на другую программу.'
     }
@@ -132,8 +134,15 @@ function Copy-Controller($destination) {
     }
 }
 
+function Set-ControllerPath($value) {
+    $result = Invoke-CimMethod -InputObject $registered -MethodName Change -Arguments @{PathName=$value}
+    if ($result.ReturnValue -ne 0) { throw "Не удалось изменить путь службы. Код: $($result.ReturnValue)" }
+}
+
 if ($Action -eq 'Update') {
     if ($registered.State -notin @('Running', 'Stopped')) { throw 'Дождись завершения запуска или остановки службы.' }
+    if ($oldExe -ne $exe -and (Test-Path -LiteralPath $controller)) { throw 'В папке службы уже есть другой контроллер.' }
+    $pathChanged = $false
     $running = $registered.State -eq 'Running'
     $stage = Join-Path $root ("update-" + [guid]::NewGuid().ToString('N'))
     $previous = Join-Path $root ("previous-" + [guid]::NewGuid().ToString('N'))
@@ -145,20 +154,27 @@ if ($Action -eq 'Update') {
         if ($running) { Stop-Service -Name $name -ErrorAction Stop }
         try {
             foreach ($part in @($exe, '_internal')) {
-                Move-Item -LiteralPath "$service\$part" -Destination $previous
+                $oldPart = if ($part -eq $exe) { $oldExe } else { $part }
+                Move-Item -LiteralPath "$service\$oldPart" -Destination $previous
                 Move-Item -LiteralPath "$stage\$part" -Destination $service
+            }
+            if ($oldExe -ne $exe) {
+                Set-ControllerPath $command
+                $pathChanged = $true
             }
             if ($running) { Start-Service -Name $name -ErrorAction Stop }
         } catch {
             if ($running -and (Get-Service -Name $name).Status -ne 'Stopped') { Stop-Service -Name $name }
             foreach ($part in @('_internal', $exe)) {
-                if (Test-Path -LiteralPath "$previous\$part") {
+                $oldPart = if ($part -eq $exe) { $oldExe } else { $part }
+                if (Test-Path -LiteralPath "$previous\$oldPart") {
                     if (Test-Path -LiteralPath "$service\$part") {
                         Move-Item -LiteralPath "$service\$part" -Destination $stage
                     }
-                    Move-Item -LiteralPath "$previous\$part" -Destination $service
+                    Move-Item -LiteralPath "$previous\$oldPart" -Destination $service
                 }
             }
+            if ($pathChanged) { Set-ControllerPath $registered.PathName }
             if ($running) { Start-Service -Name $name }
             throw
         }

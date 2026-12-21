@@ -1,7 +1,6 @@
 """Manual update check. Background work never closes or writes to an open dialog."""
 
 from concurrent.futures import Future
-from copy import deepcopy
 from threading import Thread
 
 from PySide6.QtCore import QTimer
@@ -9,20 +8,18 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 from ..core import updates
 from ..platforms import MAC
-from .app import button, label
+from .app import StatusLabel, button
 
 
 class UpdateControls:
     def __init__(self, dialog, line, layout):
         self.dialog = dialog
-        self.original = deepcopy(dialog.library.settings)
         self.root = updates.installation()
         self.build = None
         self.action = button("Проверить обновления", self.clicked)
         self.action.setAutoDefault(False)
         line.addWidget(self.action)
-        self.status = label("")
-        self.status.setWordWrap(True)
+        self.status = StatusLabel()
         layout.addWidget(self.status)
         self.timer = QTimer(dialog)
         self.timer.timeout.connect(self.poll)
@@ -36,12 +33,8 @@ class UpdateControls:
 
     def clean(self):
         dialog = self.dialog
-        dialog.collect()
-        library = dialog.library
-        if (dialog.editor.dirty or library.restored or library.settings != self.original
-                or library.scenes != dialog.editor.scenes or library.recent != dialog.editor.recent
-                or dialog.autostart.isChecked() != dialog.old_startup):
-            self.status.setText("Сначала сохрани или отмени правки профиля и настроек.")
+        if dialog.editor.dirty or dialog.has_changes():
+            self.status.setText("Сначала сохрани или отмени правки профиля и настроек.", "warning")
             return False
         return True
 
@@ -85,17 +78,17 @@ class UpdateControls:
                 self.dialog.reject()
                 QApplication.quit()
             elif not result:
-                self.status.setText("Нет доступных выпусков. Проверь доступ к репозиторию.")
+                self.status.setText("Нет доступных выпусков. Проверь доступ к репозиторию.", "warning")
             elif result <= updates.BUILD:
-                self.status.setText("Установлена последняя версия.")
+                self.status.setText("Установлена последняя версия.", "ok")
             elif self.root:
                 self.build = result
                 self.action.setText(f"Установить сборку {result}")
-                self.status.setText("Доступна новая версия. При установке редактор перезапустится.")
+                self.status.setText("Доступна новая версия. При установке редактор перезапустится.", "ok")
             else:
                 self.status.setText(f"Доступна сборка {result}. Установка в тестовой копии отключена.")
         except Exception as error:
             self.status.setText(str(error) if type(error) is ValueError else
-                                "Обновление не удалось. Проверь доступ к GitHub и права на запись.")
+                                "Обновление не удалось. Проверь доступ к GitHub и права на запись.", "error")
             self.action.setText("Проверить обновления")
             self.build = None

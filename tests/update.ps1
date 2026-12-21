@@ -7,7 +7,13 @@ $work = Join-Path $package '.light-update-test'
 $mockRoot = Join-Path $Sandbox 'system'
 $service = Join-Path $mockRoot 'service'
 $exe = 'andrewsha-light-controller-service.exe'
-function Get-CimInstance { [pscustomobject]@{PathName="`"$service\$exe`" --service"; State='Running'} }
+$registration = @{PathName="`"$service\$exe`" --service"; State='Running'}
+function Get-CimInstance { [pscustomobject]$registration }
+function Invoke-CimMethod($InputObject, $MethodName, $Arguments) {
+    if ($MethodName -ne 'Change' -or $Arguments.Count -ne 1) { throw 'Unexpected SCM change' }
+    $registration.PathName = $Arguments.PathName
+    [pscustomobject]@{ReturnValue=0}
+}
 function Get-Service { [pscustomobject]@{Status='Stopped'} }
 $calls = @{ stops = 0; starts = 0; failStart = $false }
 function Stop-Service { $calls.stops++ }
@@ -64,6 +70,23 @@ foreach ($file in $files) { Expect "$service\$file" 'new' }
 Expect "$service\boot.json" 'boot'
 Expect "$service\service.log" 'log'
 
+$legacy = "$service\andrewsha-light-controller.exe"
+Move-Item -LiteralPath "$service\$exe" -Destination $legacy
+Put $legacy 'legacy'
+$registration.PathName = "`"$legacy`""
+$calls.failStart = $true
+try { & $installer -Action Update -ManifestHash $digest; throw 'Unexpected legacy success' }
+catch { if ($_.Exception.Message -ne 'Simulated startup failure') { throw } }
+Expect $legacy 'legacy'
+if ($registration.PathName -ne "`"$legacy`"" -or (Test-Path -LiteralPath "$service\$exe")) { throw 'Legacy rollback failed' }
+$registration.State = 'Stopped'
+$starts = $calls.starts
+& $installer -Action Update -ManifestHash $digest
+if ($registration.PathName -ne "`"$service\$exe`" --service" -or $calls.starts -ne $starts) { throw 'Migration failed' }
+Expect "$service\$exe" 'new'
+Expect "$service\boot.json" 'boot'
+Expect "$service\service.log" 'log'
+
 # Load the portable transaction without its interactive entry point.
 $helper = Get-Content -LiteralPath "$PSScriptRoot\..\tools\update.ps1" -Raw
 $helper = ($helper -split '(?m)^try \{', 2)[0]
@@ -83,14 +106,17 @@ foreach ($part in $parts) {
     Put "$root\$part" 'before'
     Put "$stage\$part" 'after'
 }
+Remove-Item -LiteralPath "$root\README.md"
 try { Install-Package; throw 'Unexpected success' }
 catch { if ($_.Exception.Message -ne 'Cancelled elevation') { throw } }
+if (Test-Path -LiteralPath "$root\README.md") { throw 'README rollback failed' }
 Expect "$root\$exe" 'before'
 Expect "$root\_internal\python311.dll" 'before'
 Expect "$root\user\profiles\scene.json" 'keep'
 Remove-Item -LiteralPath $previous -Recurse
 function Update-Controller {}
 Install-Package
+Expect "$root\README.md" 'after'
 Expect "$root\$exe" 'after'
 Expect "$root\_internal\python311.dll" 'after'
 Expect "$previous\$exe" 'before'

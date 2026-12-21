@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .automation import Settings
-from .profiles import HEX, import_orp, parse_profiles, profile_data
+from .profiles import HEX, import_orp, parse_profiles, profile_data, valid_profile_name
 from .storage import commit_files, read_json, save_profiles, write_json
 
 
@@ -22,12 +22,15 @@ class Library:
                     else parse_profiles(read_json(path)))
         taken = {name.casefold() for name in self.scenes}
         for name, scene in incoming.items():
-            candidate = name[:48].strip()
+            name = name.strip()[:48].rstrip()
+            if not valid_profile_name(name):
+                name = "Импортированный профиль"
+            candidate = name
             number = 1
             while candidate.casefold() in taken:
                 number += 1
                 suffix = f" ({number})"
-                candidate = name[:48 - len(suffix)] + suffix
+                candidate = name[:48 - len(suffix)].rstrip() + suffix
             self.scenes[candidate] = scene
             taken.add(candidate.casefold())
         return len(incoming)

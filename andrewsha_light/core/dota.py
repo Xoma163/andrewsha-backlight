@@ -134,6 +134,7 @@ def parse_match(data, previous=None):
     respawn = 0 if alive else _number(hero.get("respawn_seconds"))
     longest = max(respawn, previous.longest if previous and not alive else 0)
     mana = _number(hero.get("mana"), None)
+    disabled = hero.get("stunned") is True or hero.get("hexed") is True
     slots = {}
     for index, entry in _slots(data):
         skill = entry.get("name")
@@ -143,7 +144,8 @@ def parse_match(data, previous=None):
         remaining = _number(entry.get("cooldown"))
         old = previous.slots.get(index) if previous else None
         peak = max(remaining, old.peak) if remaining and old and old.name == skill else remaining
-        blocked = hero.get("silenced" if index < 6 else "muted") is True
+        blocked = (hero.get("silenced" if index < 6 else "muted") is True
+                   or (disabled and not remaining and entry.get("can_cast") is not True))
         costs = MANA.get(skill, (0,))
         level = max(1, int(_number(entry.get("level"), 1)))
         cost = _number(entry.get("mana_cost"), costs[min(level, len(costs)) - 1])

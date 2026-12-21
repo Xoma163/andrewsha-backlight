@@ -34,7 +34,12 @@ def verify(folder, extracted):
                 if replace_app "$2" "$3"; then exit 1; fi
                 test -f "$2/previous"
                 open() { return 0; }
-                replace_app "$2" "$3"
+                sleep() { :; }
+                if replace_app "$2" "$3"; then exit 1; fi
+                test -f previous.app/previous || exit 1
+                mv "$2" new/ && mv previous.app "$2" || exit 1
+                open() { test "$4" = "--update-ready" && touch started; }
+                replace_app "$2" "$3" || exit 1
                 test ! -e "$2/previous"
                 codesign --verify --deep --strict "$2"
                 "$2/Contents/MacOS/andrewsha-light" --check-install

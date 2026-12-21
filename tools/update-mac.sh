@@ -13,9 +13,18 @@ replace_app() {
     /usr/bin/codesign --verify --deep --strict "$new" || return 1
     mv "$app" previous.app || return 1
     if mv "$new" "$app"; then
-        if "$app/$exe" --check-update "$build" && open "$app"; then
-            rm -rf previous.app
-            return 0
+        if "$app/$exe" --check-update "$build" && "$app/$exe" --check-install &&
+           open -n "$app" --args --update-ready "${PWD##*/}"; then
+            for i in {1..30}; do
+                if [[ -f started ]]; then
+                    rm -rf previous.app
+                    return 0
+                fi
+                sleep 1
+            done
+            # The editor may still be starting. Never swap a potentially running bundle.
+            echo "Startup not confirmed. Previous version retained in $PWD/previous.app" >&2
+            return 1
         fi
         mv "$app" "$new" || return 1
     fi
@@ -30,7 +39,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     for i in {1..60}; do kill -0 "$1" 2>/dev/null || break; sleep 1; done
     if ! kill -0 "$1" 2>/dev/null; then
         if ! replace_app "$2" "$3"; then
-            [[ ! -d "$2" ]] || open "$2" || true
+            [[ -d previous.app || ! -d "$2" ]] || open "$2" || true
             /usr/bin/osascript -e 'display alert "Не удалось обновить приложение. Проверь update.log."' || true
         fi
     fi

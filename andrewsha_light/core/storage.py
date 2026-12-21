@@ -4,15 +4,18 @@ import json
 import re
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from unicodedata import normalize
 
 from .profiles import parse_profiles, profile_data
 
+MAX_JSON_BYTES = 32 * 1024 * 1024
+JSON_SIZE_ERROR = "Размер файла JSON превышает 32 МиБ."
+
 
 def read_json(path):
-    if path.stat().st_size > 32 * 1024 * 1024:
-        raise ValueError("Файл больше 32 МБ")
+    if path.stat().st_size > MAX_JSON_BYTES:
+        raise ValueError(JSON_SIZE_ERROR)
     try:
         return json.loads(path.read_text(encoding="utf-8-sig"))
     except (ValueError, RecursionError) as error:
@@ -21,9 +24,16 @@ def read_json(path):
 
 def write_json(path, obj):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    stream = NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False)
+    tmp = Path(stream.name)
+    try:
+        with stream:
+            json.dump(obj, stream, ensure_ascii=False, indent=2)
+        if tmp.stat().st_size > MAX_JSON_BYTES:
+            raise ValueError(JSON_SIZE_ERROR)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def commit_files(files):

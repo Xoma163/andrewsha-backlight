@@ -260,7 +260,7 @@ class EffectsDialog(QDialog):
         title = QLabel("Палитра")
         title.setObjectName("heading")
         top.addWidget(title)
-        self.presets = ComboBox()
+        self.presets = ComboBox(profiles=True)
         self.presets.setAccessibleName("Палитра")
         self.presets.setFixedWidth(350)
         self.presets.addItem("Своя палитра")

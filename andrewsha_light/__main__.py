@@ -2,8 +2,9 @@ import logging
 import os
 import sys
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
-from PySide6.QtCore import QLockFile, Qt
+from PySide6.QtCore import QLockFile, Qt, QTimer
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
@@ -12,6 +13,19 @@ from andrewsha_light.release_info import BUILD
 from andrewsha_light.ui.app import open_editor
 from andrewsha_light.ui.color_dialog import install_translations
 from andrewsha_light.ui.tray import Controller
+
+
+def confirm_mac_update():
+    # Acknowledge only from the running editor's event loop, never from a probe.
+    name = sys.argv[2]
+    if not (name.startswith(".light-update-") and name.endswith("-ready") and Path(name).name == name):
+        return
+    work = Path(sys.executable).resolve().parents[3] / name
+    if work.is_dir() and not work.is_symlink():
+        try:
+            (work / "started").touch(exist_ok=False)
+        except OSError:
+            logging.exception("Cannot confirm updated editor startup")
 
 
 def main(enable_tray=True):
@@ -58,7 +72,7 @@ def main(enable_tray=True):
                 logging.info("macOS controller started; build=%s", BUILD)
                 worker.start()
                 QLocalServer.removeServer(name)
-            controller = Controller(editor)
+            controller = Controller(editor, background=True)
             server = QLocalServer(app)
             server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
 
@@ -78,6 +92,8 @@ def main(enable_tray=True):
     if not (enable_tray and "--tray" in sys.argv and controller.settings.start_hidden
             and QSystemTrayIcon.isSystemTrayAvailable()):
         editor.show()
+    if MAC and getattr(sys, "frozen", False) and len(sys.argv) == 3 and sys.argv[1] == "--update-ready":
+        QTimer.singleShot(0, confirm_mac_update)
     try:
         return app.exec()
     finally:

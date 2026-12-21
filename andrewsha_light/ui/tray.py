@@ -10,7 +10,6 @@ from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
     QHBoxLayout,
-    QListWidget,
     QMenu,
     QMessageBox,
     QSystemTrayIcon,
@@ -25,9 +24,10 @@ from ..core.library import Library
 from ..core.profiles import DEVICE_ZONES, Scene, profile_names
 from ..core.storage import read_json, write_json
 from ..platforms import MAC
-from .app import button, label
+from .app import StatusLabel, button, label
 from .branding import icon
-from .combo import ComboBox
+from .combo import ComboBox, HintList
+from .output_queue import OutputQueue
 from .settings_ui import DEVICES, SettingsCheckBox, SettingsDialog, number_row
 
 if MAC:
@@ -53,7 +53,7 @@ class RulesPage(QWidget):
         top = QHBoxLayout()
         layout.addLayout(top)
         top.addWidget(label("Профиль по умолчанию", "heading"))
-        self.base = ComboBox(flexible=True)
+        self.base = ComboBox(flexible=True, profiles=True)
         self.base.setAccessibleName("Профиль по умолчанию")
         self.base.addItems(profile_names(editor.scenes))
         self.base.setCurrentText(settings.default)
@@ -78,19 +78,17 @@ class RulesPage(QWidget):
         self.exe.lineEdit().setPlaceholderText("Например, Safari.app" if MAC else "Например, game.exe")
         fields.addWidget(self.exe, 2)
         fields.addWidget(button("Файл…", self.browse))
-        self.profile = ComboBox(flexible=True)
+        self.profile = ComboBox(flexible=True, profiles=True)
         self.profile.setAccessibleName("Профиль для приложения")
         self.profile.addItems(profile_names(editor.scenes))
         self.profile.setCurrentText(editor.active)
         fields.addWidget(self.profile, 1)
         fields.addWidget(button("Назначить", self.assign))
-        self.rules = QListWidget()
+        self.rules = HintList("Правил пока нет.\nВыбери приложение и профиль, затем нажми «Назначить».")
         self.rules.currentRowChanged.connect(self.select_rule)
         layout.addWidget(self.rules)
-        self.update_rules()
         suffix = ".app" if MAC else ".exe"
-        self.hint = label(f"Выбери программу или введи имя {suffix}. Без правила действует основной профиль.")
-        self.hint.setWordWrap(True)
+        self.hint = StatusLabel(f"Выбери программу или введи имя {suffix}. Без правила действует основной профиль.")
         layout.addWidget(self.hint)
         bottom = QHBoxLayout()
         layout.addLayout(bottom)
@@ -99,8 +97,11 @@ class RulesPage(QWidget):
         self.capture_timer = QTimer(self)
         self.capture_timer.setInterval(200)
         self.capture_timer.timeout.connect(self.capture_window)
-        bottom.addWidget(button("Удалить правило", self.remove))
+        self.remove_button = button("Удалить правило", self.remove)
+        self.remove_button.setEnabled(False)
+        bottom.addWidget(self.remove_button)
         bottom.addStretch()
+        self.update_rules()
 
     def toggle_capture(self):
         if self.capture_timer.isActive():
@@ -149,8 +150,10 @@ class RulesPage(QWidget):
         self.names = sorted(self.settings.rules)
         for exe in self.names:
             self.rules.addItem(f"  {exe}     ·     {self.settings.rules[exe]}")
+            self.rules.item(self.rules.count() - 1).setToolTip(f"{exe} · {self.settings.rules[exe]}")
 
     def select_rule(self, row):
+        self.remove_button.setEnabled(row >= 0)
         if row >= 0:
             name = self.names[row]
             self.exe.setCurrentText(name)
@@ -170,12 +173,12 @@ class RulesPage(QWidget):
         try:
             key = exe_name(self.exe.currentText())
         except ValueError as e:
-            self.hint.setText(str(e))
+            self.hint.setText(str(e), "warning")
             return
         self.settings.rules[key] = self.profile.currentText()
         self.update_rules()
         self.rules.setCurrentRow(self.names.index(key))
-        self.hint.setText("Нажми «Сохранить», чтобы применить правила.")
+        self.hint.setText("Нажми «Сохранить», чтобы применить правила.", "ok")
 
     def remove(self):
         row = self.rules.currentRow()
@@ -190,9 +193,10 @@ class RulesPage(QWidget):
 
 
 class Controller(QObject):
-    def __init__(self, editor):
+    def __init__(self, editor, *, background=False):
         super().__init__(editor)
         self.editor = editor
+        self.dialog = None
         self.path = editor.path.with_name("automation.json")
         self.settings = Settings.load(self.path, editor.scenes)
         editor.set_lengths(self.settings.lengths)
@@ -201,6 +205,10 @@ class Controller(QObject):
         self.process = ""
         self.current = False
         self.applied = None
+        self.live_devices = set()
+        self.io = None
+        self.sequence = self.policy_seq = self.base_seq = 0
+        self.recovering = None
         self.dota = None
         self.dota_error = ""
         self.dota_frame = None
@@ -251,12 +259,15 @@ class Controller(QObject):
         # Never run IPC or USB transfers inside a native session callback.
         self.watcher.lock_changed.connect(self.session_changed, Qt.ConnectionType.QueuedConnection)
         self.watcher.resumed.connect(self.power_resumed, Qt.ConnectionType.QueuedConnection)
+        if background:
+            self.io = OutputQueue(request, self)
         QApplication.instance().aboutToQuit.connect(self.stop)
         self.watcher.sample()
         if self.current is False and not self.retry.isActive():
             self.apply_policy()
 
     def apply_preferences(self):
+        self.editor.update_output_controls(self.settings)
         self.configure_dota()
         self.watcher.timer.setInterval(self.settings.delay_ms)
         self.editor.hide_on_close = self.settings.close_to_tray and QSystemTrayIcon.isSystemTrayAvailable()
@@ -329,14 +340,22 @@ class Controller(QObject):
         frame = overlay(profile, match, opts.keys) if profile else None
         if frame == self.dota_frame:
             return
-        try:
-            reply = request({"op": "device", "device": "keyboard", "scene": vars(frame or self.applied)})
-        except (RuntimeError, ValueError, OSError):
-            self.dota_retry = monotonic() + 2
-            return
+        previous = self.dota_frame
         self.dota_frame = frame
-        if reply["errors"]:
-            self.dota_retry = monotonic() + 2
+        policy = self.policy_seq
+
+        def sent(reply):
+            if policy != self.policy_seq or self.dota_frame is not frame:
+                return
+            if isinstance(reply, Exception) or reply["errors"]:
+                self.dota_retry = monotonic() + 2
+                if isinstance(reply, Exception):
+                    self.dota_frame = previous
+                    if previous is not None:
+                        self.dota_timer.start()
+
+        self.dispatch({"op": "device", "device": "keyboard", "scene": vars(frame or self.applied)},
+                      sent, stream="dota")
 
     def power_resumed(self):
         # Engine applies the wake scene even without an editor. Mirror it here so
@@ -350,8 +369,12 @@ class Controller(QObject):
         self.dota_frame = None
         self.event_action = action
         self.current = self.policy_profile()
+        self.sequence += 1
+        self.policy_seq = self.sequence
+        self.recovering = None
         scene = self.editor.scenes[self.current] if self.current else Scene.solid("#000000")
         self.applied = deepcopy(scene.for_output(self.settings.lengths))
+        self.live_devices.clear()
         if self.idle == "keyboard":
             # Keep only the keyboard dark. Other devices should use the wake profile.
             self.apply_policy(force=True)
@@ -414,7 +437,7 @@ class Controller(QObject):
                 return
             window = read_json(self.geometry_path)
         except (OSError, ValueError):
-            self.editor.status.setText("Не удалось восстановить положение окна.")
+            self.editor.status.setText("Не удалось восстановить положение окна.", "error")
             return
         if (not isinstance(window, dict)
                 or any(type(window.get(k)) is not int or abs(window[k]) > 100000 for k in ("x", "y"))
@@ -446,7 +469,7 @@ class Controller(QObject):
             })
             return True
         except OSError:
-            self.editor.status.setText("Не удалось сохранить положение окна.")
+            self.editor.status.setText("Не удалось сохранить положение окна.", "error")
             return False
 
     def queue_preview(self, device):
@@ -460,7 +483,7 @@ class Controller(QObject):
         pending, self.pending = self.pending, set()
         if self.settings.live and self.current == self.editor.active:
             for device in pending:
-                self.send_device(device)
+                self.send_device(device, live=True)
 
     def foreground(self, process):
         if self.locked:
@@ -474,44 +497,116 @@ class Controller(QObject):
         self.apply_policy()
 
     def check_connections(self):
+        policy = self.policy_seq
+
+        def checked(reply):
+            if self.editor.isVisible():
+                self.editor.show_connections({} if isinstance(reply, Exception) else reply)
+            if self.recovering and policy == self.policy_seq and not isinstance(reply, Exception):
+                title, devices, revision, text, tone = self.recovering
+                if (not reply.get("sleeping") and not reply.get("errors")
+                        and not ("keyboard" in devices and reply.get("keyboard_pending"))
+                        and devices.issubset(reply.get("connected", []))):
+                    self.recovering = None
+                    self.tray.setToolTip(f"{EDITOR_TITLE} · {title}")
+                    if self.editor.status.revision == revision:
+                        self.editor.status.setText(text, tone)
+                elif reply.get("errors", {}).get("keyboard") and self.editor.status.revision == revision:
+                    self.editor.status.setText("Клавиатура: " + reply["errors"]["keyboard"], "error")
+                    self.recovering = title, devices, self.editor.status.revision, text, tone
+
+        self.dispatch({"op": "status"}, checked, stream="status")
+
+    def dispatch(self, message, callback, *, stream=None):
+        if self.io is not None:
+            self.io.submit(message, callback, stream=stream)
+            return True
         try:
-            status = request({"op": "status"})
-        except (RuntimeError, OSError, ValueError):
-            status = {}
-        self.editor.show_connections(status)
+            reply = request(message)
+        except (RuntimeError, ValueError, OSError) as error:
+            callback(error)
+            return False
+        callback(reply)
+        return True
 
     def policy_profile(self):
         if self.event_action:
             return self.settings.session_profile(self.event_action)
         return self.settings.resolve(self.process)
 
-    def transmit(self, message):
-        try:
-            reply = request(message)
-        except (RuntimeError, ValueError, OSError) as e:
-            self.editor.status.setText(str(e))
-            self.tray.setToolTip(f"{EDITOR_TITLE} · {e}")
-            return False
+    def transmit(self, message, *, policy=False, live=False, saved=False, accepted=None):
+        self.sequence += 1
+        seq = self.sequence
+        if policy:
+            self.policy_seq = seq
+            self.recovering = None
         if "base" in message:
-            self.power_ready = reply.get("power_ready", False)
-            if "power" in message and not self.power_ready:
-                self.editor.status.setText("Для профилей событий обнови службу Windows вместе с редактором.")
-                return True
-        errors = reply["errors"]
-        if errors:
-            details = "; ".join(f"{DEVICES.get(k, k)}: {v}" for k, v in errors.items())
-            self.editor.status.setText("Повторная попытка: " + details)
+            self.base_seq = seq
+        name = self.policy_profile()
+        title = name or "Выключено"
+        tone = "ok"
+        if not policy:
+            if self.editor.dirty:
+                text, tone = "Применено на устройстве · изменения не сохранены", "warning"
+            else:
+                text = "Настройки устройства применены."
+        elif self.idle:
+            title = {"lock": "Экран заблокирован", "keyboard": "Клавиатура погашена",
+                     "all": "Бездействие"}[self.idle]
+            text = title if self.locked else title + " · подсветка восстановится автоматически."
         elif message["op"] == "device":
-            self.editor.status.setText("Настройки устройства применены.")
+            text = "Подсветка клавиатуры восстановлена."
         else:
-            name = self.policy_profile()
             enabled = [self.settings.output.devices[d] for d in DEVICES]
             targets = "ко всем устройствам" if all(enabled) else "к выбранным устройствам"
             text = f"Профиль «{name}» применён {targets}." if name else "Подсветка выключена."
-            self.editor.status.setText(text if any(enabled) else "Управление всеми устройствами отключено.")
-        return True
+            if not any(enabled):
+                title = "Нет устройств"
+                text, tone = "Управление всеми устройствами отключено.", "warning"
+        prefix = "Сохранено. " if saved else ""
+        status = self.editor.status
+        if self.io and not live:
+            status.setText(prefix + "Отправка…")
+        revision = status.revision
 
-    def apply_policy(self, force=False):
+        def received(reply):
+            failed = isinstance(reply, Exception)
+            if not failed and accepted is not None:
+                accepted(reply["errors"])
+            if seq == self.base_seq:
+                self.power_ready = not failed and reply.get("power_ready", False)
+                if failed:
+                    self.sync_base = True
+            if failed and policy and self.io and (seq == self.policy_seq or seq == self.base_seq):
+                self.current = False
+                self.retry.start(4000)
+            if seq == self.policy_seq:
+                shown = "Нет связи" if failed else title
+                if not failed and reply["errors"]:
+                    shown += " · ошибка"
+                self.tray.setToolTip(f"{EDITOR_TITLE} · {shown}")
+            if seq != self.sequence:
+                return
+            if failed:
+                status.setText(prefix + str(reply), "error")
+            elif reply["errors"]:
+                details = "; ".join(f"{DEVICES.get(k, k)}: {v}" for k, v in reply["errors"].items())
+                status.setText(prefix + "Повторная попытка: " + details, "error")
+                devices = set(reply["errors"])
+                if reply.get("keyboard_pending"):
+                    devices.add("keyboard")
+                self.recovering = title, devices, status.revision, "Связь с устройствами восстановлена.", "ok"
+            elif "power" in message and not self.power_ready:
+                status.setText("Для профилей событий обнови службу Windows вместе с редактором.", "warning")
+            elif reply.get("keyboard_pending") and status.revision == revision:
+                status.setText(prefix + "Клавиатура подключается. Изменения в очереди.", "warning")
+                self.recovering = title, {"keyboard"}, status.revision, prefix + text, tone
+            elif status.revision == revision:
+                status.setText(prefix + text, tone)
+
+        return self.dispatch(message, received, stream=message["device"] if live else None)
+
+    def apply_policy(self, force=False, *, saved=False):
         if self.sync_base:
             self.event_action = None
         name = self.policy_profile()
@@ -552,7 +647,7 @@ class Controller(QObject):
         keep = (self.sent_idle == "lock" and self.idle is None and not self.sync_base
                 and self.settings.session["unlock"] == "keep"
                 and self.event_action == self.settings.session["lock"] and "temporary" not in msg)
-        if not keep and not self.transmit(msg):
+        if not keep and not self.transmit(msg, policy=True, saved=saved):
             self.retry.start(4000)
             return
         self.retry.stop()
@@ -563,52 +658,61 @@ class Controller(QObject):
         self.dota_retry = 0
         if not same:
             self.applied = deepcopy(scene)
+            self.live_devices.clear()
+        if keep:
+            self.sequence += 1
+            self.policy_seq = self.sequence
+            self.recovering = None
+            title = name or "Выключено"
+            self.tray.setToolTip(f"{EDITOR_TITLE} · {title}")
+            self.editor.status.setText(title)
         self.update_dota()
-        title = name or "Выключено"
-        if self.idle == "lock":
-            title = "Экран заблокирован"
-            self.editor.status.setText(title)
-        elif self.idle:
-            title = "Клавиатура погашена" if self.idle == "keyboard" else "Бездействие"
-            self.editor.status.setText(title + " · подсветка восстановится автоматически.")
-        elif same and msg["op"] == "device":
-            self.editor.status.setText("Подсветка клавиатуры восстановлена.")
-        elif keep:
-            self.editor.status.setText(title)
-        self.tray.setToolTip(f"{EDITOR_TITLE} · {title}")
 
-    def send_device(self, device):
+    def send_device(self, device, *, live=False):
         self.pending.discard(device)
         if self.locked:
             return
         if not self.settings.output.devices[device]:
-            self.editor.status.setText("Управление отключено в разделе «Устройства».")
+            self.editor.status.setText("Управление отключено в разделе «Устройства».", "warning")
             return
         if not self.settings.enabled:
-            self.editor.status.setText("Подсветка выключена. Выбери профиль или включи её в разделе «События».")
+            self.editor.status.setText("Подсветка выключена. Выбери профиль или включи её в разделе «События».", "warning")
             return
         if self.idle in ("all", device):
             self.check_idle()
             if self.idle in ("all", device):
                 return
-        scene = self.editor.scene.for_output(self.settings.lengths)
-        if self.transmit({"op": "device", "device": device, "scene": vars(scene)}) and self.applied:
+        scene = deepcopy(self.editor.scene.for_output(self.settings.lengths))
+        applied = self.applied
+
+        def accepted(errors):
+            if applied is None or applied is not self.applied:
+                return
+            # A device error leaves the frame scheduled for retry in Engine.
+            if live:
+                self.live_devices.add(device)
+            if errors:
+                return
+            if not live:
+                self.live_devices.discard(device)
             if device == "keyboard":
                 self.dota_frame = None
             for zone in DEVICE_ZONES[device]:
-                self.applied.colors[zone] = scene.colors[zone].copy()
+                applied.colors[zone] = scene.colors[zone].copy()
             for field in ("brightness", "effects", "masks", "gradients"):
-                target, source = getattr(self.applied, field), getattr(scene, field)
+                target, source = getattr(applied, field), getattr(scene, field)
                 if device in source:
                     target[device] = deepcopy(source[device])
                 else:
                     target.pop(device, None)
 
+        self.transmit({"op": "device", "device": device, "scene": vars(scene)}, live=live, accepted=accepted)
+
     def on_save(self, name):
         if name == self.settings.default or "profile:" + name in self.settings.power.values():
             self.sync_base = True
         if self.sync_base or name == self.current:
-            self.apply_policy(force=True)
+            self.apply_policy(force=True, saved=True)
 
     def change(self, settings):
         try:
@@ -617,6 +721,7 @@ class Controller(QObject):
             QMessageBox.warning(self.editor, "Настройки", str(e))
             return False
         self.settings = settings
+        self.editor.update_output_controls(settings)
         self.idle = self.idle_target()
         if not self.editor.dirty and self.editor.active != settings.default:
             self.editor.show_profile(settings.default)
@@ -631,8 +736,11 @@ class Controller(QObject):
         return self.change(settings)
 
     def configure(self):
-        if getattr(self, "dialog", None) is not None:
+        if self.dialog is not None:
+            if self.dialog.isMinimized():
+                self.dialog.showNormal()
             self.dialog.raise_()
+            self.dialog.activateWindow()
             return
         library = Library(self.editor.scenes, self.settings, self.editor.recent)
         rules = RulesPage(self.editor, library.settings, self.recent)
@@ -674,18 +782,30 @@ class Controller(QObject):
                 self.queue_preview(device)
 
     def populate(self):
-        available = getattr(self, "dialog", None) is None
-        self.open_action.setEnabled(available)
-        self.profile_menu.setEnabled(available)
-        self.quit_action.setEnabled(available)
         self.profile_menu.clear()
         for name in profile_names(self.editor.scenes):
             action = self.profile_menu.addAction(name.replace("&", "&&"))
             action.setCheckable(True)
             action.setChecked(name == self.settings.default)
-            action.triggered.connect(lambda checked=False, n=name: self.select(n))
+            action.triggered.connect(lambda checked=False, n=name: self.tray_select(n))
+
+    def leave_settings(self):
+        # Never dismiss an outstanding confirmation, file picker or effect editor.
+        modal = QApplication.activeModalWidget()
+        if modal is not None and modal is not self.dialog:
+            modal.raise_()
+            modal.activateWindow()
+            return False
+        return self.dialog is None or self.dialog.close_for_tray()
+
+    def tray_select(self, name):
+        # Saving a restored library can remove the profile selected in the old menu.
+        if self.leave_settings() and name in self.editor.scenes:
+            self.select(name)
 
     def show(self):
+        if not self.leave_settings():
+            return
         if self.editor.isMaximized():
             self.editor.showMaximized()
         else:
@@ -698,12 +818,20 @@ class Controller(QObject):
             self.show()
 
     def quit(self):
-        if self.editor.can_discard():
-            QApplication.quit()
+        # Explicit tray exit discards drafts; the window's close button keeps its own policy.
+        if self.dialog is not None:
+            self.dialog.reject()
+        QApplication.exit(0)
 
     def stop(self):
         self.save_geometry()
+        self.live_timer.stop()
+        self.pending.clear()
         self.idle_timer.stop()
+        if self.io:
+            self.editor.hide()
+            self.tray.hide()
+            self.io.finish_edits()
         if self.screen is not None:
             self.screen.close()
             self.screen = None
@@ -719,4 +847,12 @@ class Controller(QObject):
             self.event_action = None
             self.dota_retry = 0
             self.apply_policy()
+        if not self.locked and self.live_devices and self.settings.enabled:
+            # Revert only live previews. Preserve explicit Apply on other devices and never touch boot.json.
+            scene = self.editor.scenes[self.settings.default].for_output(self.settings.lengths)
+            for device in self.live_devices:
+                self.transmit({"op": "device", "device": device, "scene": vars(scene)})
+            self.live_devices.clear()
         self.dota_timer.stop()
+        if self.io:
+            self.io.close()

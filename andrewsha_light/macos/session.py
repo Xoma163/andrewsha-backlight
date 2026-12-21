@@ -5,6 +5,7 @@ import os
 import plistlib
 import sys
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
@@ -40,17 +41,30 @@ def shortcut():
     return Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
 
 
-def set_startup(enabled):
+def startup_enabled():
     path = shortcut()
     if path.is_symlink():
         raise OSError("Вместо файла автозапуска обнаружена ссылка.")
-    if path.is_file():
-        try:
-            existing = plistlib.loads(path.read_bytes())
-        except (ValueError, plistlib.InvalidFileException) as e:
-            raise OSError("Не удалось прочитать файл автозапуска.") from e
-        if not isinstance(existing, dict) or existing.get("Label") != LABEL:
-            raise OSError("Файл автозапуска принадлежит другому приложению.")
+    if not path.exists():
+        return False
+    if not path.is_file():
+        raise OSError("Ожидался файл автозапуска.")
+    try:
+        existing = plistlib.loads(path.read_bytes())
+    except (ValueError, plistlib.InvalidFileException, ExpatError) as e:
+        raise OSError("Не удалось прочитать файл автозапуска.") from e
+    if not isinstance(existing, dict) or existing.get("Label") != LABEL:
+        raise OSError("Файл автозапуска принадлежит другому приложению.")
+    args = existing.get("ProgramArguments")
+    if not isinstance(args, list) or not args or not all(isinstance(arg, str) for arg in args):
+        raise OSError("Повреждены аргументы автозапуска.")
+    return args == [str(Path(sys.executable).resolve()), "--tray"]
+
+
+def set_startup(enabled):
+    if startup_enabled() and enabled:
+        return
+    path = shortcut()
     if not enabled:
         path.unlink(missing_ok=True)
         return
@@ -59,8 +73,9 @@ def set_startup(enabled):
         raise OSError("Сначала установи приложение .app.")
     path.parent.mkdir(exist_ok=True, parents=True)
     tmp = path.with_suffix(".tmp")
-    tmp.write_bytes(plistlib.dumps({"Label": LABEL, "ProgramArguments": [str(exe), "--tray"],
-                                   "RunAtLoad": True, "LimitLoadToSessionType": "Aqua"}))
+    with tmp.open("xb") as stream:
+        plistlib.dump({"Label": LABEL, "ProgramArguments": [str(exe), "--tray"],
+                       "RunAtLoad": True, "LimitLoadToSessionType": "Aqua"}, stream)
     tmp.replace(path)
 
 

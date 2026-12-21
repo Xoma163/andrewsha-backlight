@@ -5,12 +5,13 @@ import unittest
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, get_ident
 from unittest.mock import Mock, patch
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from andrewsha_light.core.automation import OutputOptions, Settings
 from andrewsha_light.core.engine import Engine
@@ -43,6 +44,90 @@ class SettingsTest(unittest.TestCase):
         self.library = Library(self.scenes, self.settings, ["#123456"])
         write_json(self.boot, vars(self.scenes["main"]))
         self.outputs = {d: Mock() for d in DEVICE_ZONES}
+
+    def tray_with_settings(self):
+        self.enterContext(patch("andrewsha_light.ui.tray.ForegroundWatcher"))
+        self.enterContext(patch("andrewsha_light.ui.tray.request", return_value={"errors": {}}))
+        self.enterContext(patch("andrewsha_light.ui.settings_ui.startup_enabled", return_value=False))
+        tray = self.enterContext(patch("andrewsha_light.ui.tray.QSystemTrayIcon"))
+        tray.return_value.icon.return_value = QIcon()
+        editor = Editor(self.path, self.scenes)
+        self.addCleanup(editor.deleteLater)
+        ctrl = Controller(editor)
+        lib = Library(editor.scenes, ctrl.settings, editor.recent)
+        ctrl.dialog = SettingsDialog(editor, lib, RulesPage(editor, lib.settings, []), ctrl.commit)
+        ctrl.dialog.setModal(True)
+        ctrl.dialog.show()
+        self.addCleanup(ctrl.dialog.reject)
+        ctrl.populate()
+        return ctrl
+
+    def test_tray_commands_stay_enabled_and_open_editor_closes_clean_settings(self):
+        ctrl = self.tray_with_settings()
+        self.assertTrue(all(action.isEnabled() for action in ctrl.menu.actions()))
+        with patch.object(QMessageBox, "question") as ask:
+            ctrl.open_action.trigger()
+            ask.assert_not_called()
+        self.assertFalse(ctrl.dialog.isVisible())
+        self.assertTrue(ctrl.editor.isVisible())
+
+    def test_tray_open_can_cancel_or_discard_settings(self):
+        ctrl = self.tray_with_settings()
+        ctrl.dialog.fields["live"].toggle()
+        buttons = QMessageBox.StandardButton
+        with patch.object(QMessageBox, "question", side_effect=[buttons.Cancel, buttons.Discard]):
+            ctrl.open_action.trigger()
+            self.assertTrue(ctrl.dialog.isVisible())
+            self.assertFalse(ctrl.editor.isVisible())
+            ctrl.open_action.trigger()
+            self.assertFalse(ctrl.dialog.isVisible())
+            self.assertTrue(ctrl.editor.isVisible())
+            self.assertFalse(ctrl.settings.live)
+
+    def test_tray_quit_discards_both_drafts_without_prompt_or_commit(self):
+        ctrl = self.tray_with_settings()
+        ctrl.editor.dirty = True
+        ctrl.dialog.fields["live"].toggle()
+        with (patch.object(QApplication, "exit") as exit_app,
+              patch.object(QMessageBox, "question") as ask,
+              patch.object(ctrl.editor, "can_discard") as discard,
+              patch.object(ctrl.dialog, "commit") as commit):
+            ctrl.quit_action.trigger()
+            exit_app.assert_called_once_with(0)
+            ask.assert_not_called()
+            discard.assert_not_called()
+            commit.assert_not_called()
+        self.assertFalse(ctrl.dialog.isVisible())
+        self.assertFalse(ctrl.settings.live)
+        self.assertFalse(ctrl.path.exists())
+
+    def test_tray_quit_without_settings_bypasses_window_close_policy(self):
+        ctrl = self.tray_with_settings()
+        ctrl.dialog.reject()
+        ctrl.dialog = None
+        ctrl.editor.dirty = True
+        ctrl.editor.hide_on_close = False
+        with (patch.object(QApplication, "exit") as exit_app,
+              patch.object(ctrl.editor, "can_discard") as discard):
+            ctrl.quit_action.trigger()
+            exit_app.assert_called_once_with(0)
+            discard.assert_not_called()
+
+    def test_tray_profile_waits_for_successful_settings_save(self):
+        ctrl = self.tray_with_settings()
+        ctrl.dialog.fields["live"].toggle()
+        action = next(a for a in ctrl.profile_menu.actions() if a.text() == "Игры")
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Save):
+            with (patch.object(ctrl.dialog, "commit", side_effect=OSError("test")),
+                  patch.object(QMessageBox, "warning")):
+                action.trigger()
+                self.assertTrue(ctrl.dialog.isVisible())
+                self.assertEqual(ctrl.settings.default, "main")
+            action.trigger()
+        self.assertFalse(ctrl.dialog.isVisible())
+        saved = Settings.load(ctrl.path, ctrl.editor.scenes)
+        self.assertTrue(saved.live)
+        self.assertEqual(saved.default, "Игры")
 
     def test_windows_data_follows_project_or_standalone_package(self):
         project = self.root.resolve() / "Проект"
@@ -188,6 +273,116 @@ class SettingsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             save(self.path, {"Игры": self.scenes["Игры"]}, self.scenes)
         self.assertEqual(load(self.path), updated)
+
+    def test_large_backup_cannot_replace_good_copy_or_start_restore(self):
+        path = self.root / "backup.json"
+        self.library.backup(path)
+        original = path.read_bytes()
+        self.library.restore(path)
+        with patch("andrewsha_light.core.storage.MAX_JSON_BYTES", len(original) - 1):
+            with self.assertRaises(ValueError):
+                self.library.backup(path)
+            with self.assertRaises(ValueError):
+                self.library.commit(self.root, self.library)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertFalse(self.path.exists())
+        self.assertFalse(list(self.root.rglob("*.tmp")))
+        self.library.restore(path)
+
+    def test_orp_fallback_names_are_unique_and_reloadable(self):
+        name = "Импортированный профиль"
+        self.library.scenes[name.upper()] = self.scenes["main"]
+        with patch("andrewsha_light.core.library.import_orp", return_value=self.scenes["Игры"]):
+            for stem in ("   ", "a\x01b", " " * 49 + "Рабочий"):
+                self.library.import_profiles(self.root / f"{stem}.orp")
+        for expected in (name + " (2)", name + " (3)", "Рабочий"):
+            self.assertEqual(self.library.scenes[expected], self.scenes["Игры"])
+        save(self.path, self.library.scenes)
+        self.assertEqual(load(self.path), self.library.scenes)
+        with self.assertRaises(ValueError):
+            save(self.path, {" ": self.scenes["main"]}, self.library.scenes)
+        self.assertEqual(load(self.path), self.library.scenes)
+
+    def restore_dialog(self):
+        ctrl = self.tray_with_settings()
+        backup = self.root / "incoming.json"
+        Library({"Другой": self.scenes["Игры"]}, Settings("Другой"), []).backup(backup)
+        self.enterContext(patch.object(QFileDialog, "getOpenFileName", return_value=(str(backup), "")))
+        return ctrl, backup
+
+    def test_restore_clean_no_extra_prompt_and_final_confirmation(self):
+        ctrl, _ = self.restore_dialog()
+        dialog = ctrl.dialog
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No) as ask:
+            dialog.read(True)
+            ask.assert_not_called()
+            self.assertEqual(dialog.library.settings.default, "Другой")
+            dialog.accept()
+            ask.assert_called_once()
+        self.assertTrue(dialog.isVisible())
+        self.assertEqual(ctrl.settings.default, "main")
+        self.assertFalse(ctrl.path.exists())
+
+    def test_restore_cancel_invalid_and_failed_save_preserve_draft(self):
+        ctrl, backup = self.restore_dialog()
+        dialog = ctrl.dialog
+        draft = dialog.library
+        draft.scenes["Импорт"] = self.scenes["main"]
+        dialog.fields["live"].toggle()
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Cancel) as ask:
+            dialog.read(True)
+            ask.assert_called_once()
+        with (patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Save),
+              patch.object(dialog, "commit", side_effect=OSError("disk full")),
+              patch.object(QMessageBox, "warning") as warn):
+            dialog.read(True)
+            warn.assert_called_once()
+        backup.write_text("{}")
+        with patch.object(QMessageBox, "question") as ask, patch.object(QMessageBox, "warning") as warn:
+            dialog.read(True)
+            warn.assert_called_once()
+            ask.assert_not_called()
+        self.assertIs(dialog.library, draft)
+        self.assertIn("Импорт", draft.scenes)
+        self.assertTrue(dialog.fields["live"].isChecked())
+        self.assertFalse(ctrl.path.exists())
+
+    def test_discard_before_restore_does_not_change_startup_or_saved_settings(self):
+        ctrl, _ = self.restore_dialog()
+        dialog = ctrl.dialog
+        dialog.autostart.setChecked(True)
+        dialog.fields["live"].toggle()
+        with (patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Discard),
+              patch("andrewsha_light.ui.tray.set_startup") as startup):
+            dialog.read(True)
+            self.assertFalse(dialog.autostart.isChecked())
+            self.assertFalse(dialog.fields["live"].isChecked())
+            self.assertTrue(dialog.library.restored)
+            self.assertFalse(ctrl.path.exists())
+            self.assertEqual(ctrl.settings.default, "main")
+            startup.assert_not_called()
+
+    def test_save_before_restore_keeps_saved_import_in_automatic_backup(self):
+        ctrl, _ = self.restore_dialog()
+        dialog = ctrl.dialog
+        dialog.library.scenes["Импорт"] = self.scenes["main"]
+        dialog.fields["live"].toggle()
+        dialog.autostart.setChecked(True)
+        buttons = QMessageBox.StandardButton
+        with (patch.object(QMessageBox, "question", side_effect=[buttons.Save, buttons.Yes]),
+              patch("andrewsha_light.ui.tray.set_startup") as startup):
+            dialog.read(True)
+            self.assertIn("Импорт", load(self.path))
+            self.assertTrue(ctrl.settings.live)
+            self.assertFalse(dialog.fields["live"].isChecked())
+            self.assertEqual(ctrl.settings.default, "main")
+            self.assertTrue(dialog.isVisible())
+            dialog.accept()
+            startup.assert_called_once_with(True)
+        self.assertEqual(list(load(self.path)), ["Другой"])
+        self.library.restore(next((self.root / "backups").glob("*.json")))
+        self.assertIn("Импорт", self.library.scenes)
+        self.assertTrue(self.library.settings.live)
 
     def test_backup_restore_and_non_destructive_import(self):
         save(self.path, self.scenes)
@@ -356,6 +551,19 @@ class SettingsTest(unittest.TestCase):
                             "output": {"fps": {**engine.options.fps, "keyboard": 90}}})
 
     @patch("andrewsha_light.core.engine.monotonic")
+    def test_repeat_during_test_preserves_fps_history(self, clock):
+        clock.return_value = 0
+        engine = Engine(None, self.outputs)
+        engine.request({"op": "device", "device": "keyboard", "test_fps": 30})
+        engine.reapply_at = 5
+        engine.second_pass = False
+        for i in range(1, 151):
+            clock.return_value = i / 30 + .00001
+            engine.tick()
+        self.assertEqual(len(engine.sent["keyboard"]), 150)
+        self.assertEqual(engine.request({"op": "status"})["keyboard_sent_fps"], 30)
+
+    @patch("andrewsha_light.core.engine.monotonic")
     def test_device_rates_survive_temporary_override(self, clock):
         clock.return_value = 0
         engine = Engine(None, self.outputs)
@@ -401,6 +609,57 @@ class SettingsTest(unittest.TestCase):
         for name in ("case", "memory", "monitor"):
             self.outputs[name].assert_not_called()
 
+    @patch("andrewsha_light.ui.settings_ui.startup_enabled", return_value=False)
+    @patch("andrewsha_light.ui.tray.ForegroundWatcher")
+    @patch("andrewsha_light.ui.tray.QSystemTrayIcon")
+    def test_background_output_coalesces_previews_and_stops_pending_test(self, tray, watcher, startup):
+        tray.return_value.icon.return_value = QIcon()
+        engine = Engine(None, self.outputs)
+        entered, release, sent = Event(), Event(), Event()
+        calls = []
+
+        def slow_request(message):
+            calls.append((get_ident(), message))
+            if len(calls) == 1:
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError("test request stalled")
+            result = engine.request(message)
+            if message.get("test_fps") == 0:
+                sent.set()
+            return result
+
+        editor = Editor(self.path, self.scenes)
+        self.addCleanup(editor.deleteLater)
+        with patch("andrewsha_light.ui.tray.request", side_effect=slow_request):
+            ctrl = Controller(editor, background=True)
+            try:
+                self.assertTrue(entered.wait(2))
+                ctrl.settings.live = True
+                for color in ("#ff0000", "#00ff00", "#0000ff"):
+                    editor.paint_color(color)
+                    ctrl.flush_preview()
+                editor.scene.colors["keys"][50] = "#cccccc"
+                dialog = SettingsDialog(editor, self.library, RulesPage(editor, self.library.settings, []), None)
+                self.addCleanup(dialog.deleteLater)
+                dialog.nav.setCurrentRow(dialog.devices_index)
+                dialog.test_buttons["keyboard"].click()
+                dialog.reject()
+                self.assertEqual(len(calls), 1)
+                release.set()
+                self.assertTrue(sent.wait(2))
+                self.app.processEvents()
+                self.assertEqual(engine.scene.colors["keys"][50], "#0000ff")
+                self.assertEqual(sum("device" in m and "scene" in m for _, m in calls), 1)
+                self.assertTrue(all(tid != get_ident() for tid, _ in calls))
+                self.assertIn("main", ctrl.tray.setToolTip.call_args.args[0])
+                self.assertIsNone(engine.test_fps)
+            finally:
+                release.set()
+                ctrl.stop()
+            self.assertFalse(ctrl.io.thread.is_alive())
+            self.assertEqual(engine.scene, self.scenes["main"])
+
     @patch("andrewsha_light.ui.settings_ui.request")
     def test_fps_comparison_switch_and_cancel(self, request):
         engine = Engine(None, self.outputs)
@@ -433,6 +692,34 @@ class SettingsTest(unittest.TestCase):
         self.assertIsNone(engine.test_fps)
         self.assertEqual(self.library.settings.output.fps["keyboard"], 15)
         self.assertNotIn("keyboard", engine.next_frame)
+
+    @patch("andrewsha_light.ui.tray.ForegroundWatcher")
+    @patch("andrewsha_light.ui.tray.QSystemTrayIcon")
+    def test_exit_resolves_outstanding_apply_before_reverting_live(self, tray, watcher):
+        tray.return_value.icon.return_value = QIcon()
+        for fail in (True, False):
+            with self.subTest(fail=fail):
+                engine = Engine(None, self.outputs)
+
+                def send(message):
+                    if fail and message["scene"]["colors"]["keys"][50] == "#eeeeee":
+                        raise RuntimeError("offline")
+                    return engine.request(message)
+
+                editor = Editor(self.path, self.scenes)
+                self.addCleanup(editor.deleteLater)
+                with patch("andrewsha_light.ui.tray.request", side_effect=send):
+                    ctrl = Controller(editor, background=True)
+                    ctrl.settings.live = True
+                    editor.paint_color("#ff0000")
+                    ctrl.flush_preview()
+                    editor.paint_color("#eeeeee")
+                    ctrl.send_device("keyboard")
+                    # Exit without processing any queued GUI signals.
+                    ctrl.stop()
+                self.assertEqual(engine.scene.colors["keys"][50], "#010203" if fail else "#eeeeee")
+                if fail:
+                    self.assertNotEqual(ctrl.applied.colors["keys"][50], "#eeeeee")
 
     @patch("andrewsha_light.core.engine.monotonic")
     def test_all_fps_preserves_disabled_device_lengths_logo_and_scene(self, clock):

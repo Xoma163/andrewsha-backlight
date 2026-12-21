@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+from copy import deepcopy
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
@@ -25,18 +26,19 @@ from PySide6.QtWidgets import (
 
 from .. import EDITOR_TITLE, __version__
 from ..core.automation import DEFAULT_FPS, FPS_CHOICES, POWER_DEFAULTS, SESSION_DEFAULTS
+from ..core.library import Library
 from ..core.profiles import JARGB, MAX_LEDS, profile_data, profile_names
 from ..core.storage import write_json
 from ..platforms import MAC, MAC_DEVICES
 from ..release_info import BUILD
-from .app import STYLE, TITLES, button, label
+from .app import STYLE, TITLES, StatusLabel, button, label
 from .combo import ComboBox
 from .diagnostics import device_status, report
 from .updates_ui import UpdateControls
 
 if MAC:
     from ..macos.controller import request
-    from ..macos.session import shortcut
+    from ..macos.session import shortcut, startup_enabled
 else:
     from ..windows.ipc import request
     from ..windows.startup import startup_enabled
@@ -139,7 +141,12 @@ class SettingsDialog(QDialog):
     def __init__(self, editor, library, rules, commit):
         super().__init__(editor)
         self.editor = editor
+        self.io = getattr(editor.controller, "io", None)
+        self.closed = False
+        self.test_seq = 0
+        self.finished.connect(self._finish_requests)
         self.library = library
+        self.original = deepcopy(library.settings)
         self.rules = rules
         self.commit = commit
         self.folder = editor.path.parent
@@ -177,8 +184,7 @@ class SettingsDialog(QDialog):
         self.nav.currentRowChanged.connect(self.show_page)
         self.nav.setCurrentRow(0)
         footer = row(outer)
-        self.hint = label("")
-        self.hint.setWordWrap(True)
+        self.hint = StatusLabel()
         footer.addWidget(self.hint, 1)
         footer.addWidget(button("Отмена", self.reject))
         footer.addWidget(button("Сохранить", self.accept, "primary"))
@@ -228,7 +234,9 @@ class SettingsDialog(QDialog):
                                          else "Запускать редактор при входе в Windows")
         layout.addWidget(self.autostart)
         try:
-            self.old_startup = shortcut().is_file() if MAC else startup_enabled()
+            self.old_startup = startup_enabled()
+            if MAC and not self.old_startup and shortcut().is_file():
+                note(layout, "Автозапуск указывает на другую копию. Включи его заново, чтобы обновить путь.")
         except OSError as e:
             self.old_startup = False
             self.autostart.setEnabled(False)
@@ -268,7 +276,7 @@ class SettingsDialog(QDialog):
         ):
             line = row(layout)
             line.addWidget(label(title), 1)
-            combo = ComboBox(flexible=True)
+            combo = ComboBox(flexible=True, profiles=True)
             combo.setAccessibleName(title)
             line.addWidget(combo, 1)
             self.session[event] = combo
@@ -383,18 +391,47 @@ class SettingsDialog(QDialog):
         if self.testing:
             self.set_test("all", 0)
 
-    def set_test(self, target, fps):
+    def _finish_requests(self):
+        self.closed = True
+
+    def _request(self, message, done, *, stream=None):
+        if self.io is not None:
+            self.io.submit(message, done, stream=stream)
+            return
         try:
-            result = request({"op": "device", "device": target, "test_fps": fps})
-            self.hint.setText("; ".join(result["errors"].values()))
-            self.refresh_status()
+            reply = request(message)
         except (RuntimeError, OSError, ValueError, KeyError) as e:
-            self.hint.setText(str(e))
+            reply = e
+        done(reply)
+
+    def set_test(self, target, fps):
+        # A close or tab switch must enqueue Stop even if Start has not replied yet.
+        self.test_seq += 1
+        seq = self.test_seq
+        self.testing = ({k for k in DEVICES if target in ("all", k) and self.devices[k].isChecked()}
+                        if fps else set())
+        self._show_test_buttons()
+
+        def finished(result):
+            if self.closed or seq != self.test_seq:
+                return
+            if isinstance(result, Exception):
+                self.hint.setText(str(result), "error")
+            else:
+                self.hint.setText("; ".join(result["errors"].values()), "error")
+            self.refresh_status()
+
+        self._request({"op": "device", "device": target, "test_fps": fps}, finished)
+
+    def _show_test_buttons(self):
+        self.all_button.setText("Остановить" if self.testing else "Тест всех")
+        for key, control in self.test_buttons.items():
+            control.setText("Стоп" if key in self.testing else "Тест")
 
     def library_page(self, layout):
         layout.addWidget(label("Импорт и экспорт", "tag"))
         line = row(layout)
-        self.export_name = ComboBox(flexible=True)
+        self.export_name = ComboBox(flexible=True, profiles=True)
         self.export_name.setAccessibleName("Экспортируемый профиль")
         line.addWidget(self.export_name, 1)
         line.addWidget(button("Экспорт…", lambda: self.export(False)))
@@ -424,8 +461,7 @@ class SettingsDialog(QDialog):
         title.setWordWrap(True)
         line.addWidget(title, 1)
         self.updates = UpdateControls(self, line, layout)
-        self.state = label("", "tag")
-        self.state.setWordWrap(True)
+        self.state = StatusLabel()
         layout.addWidget(self.state)
         line = row(layout)
         line.addWidget(label("Журнал контроллера подсветки", "normal"), 1)
@@ -443,28 +479,42 @@ class SettingsDialog(QDialog):
             else:
                 os.startfile(self.folder)
         except OSError as e:
-            self.hint.setText(str(e))
+            self.hint.setText(str(e), "error")
 
     def diagnose(self):
-        status = self.refresh_status()
+        self.refresh_status(diagnostics=True)
+
+    def show_report(self, status):
         box = QMessageBox(self)
         box.setWindowTitle("Диагностика подсветки")
         box.setTextFormat(Qt.TextFormat.PlainText)
         box.setText(report(status, DEVICES, self.state.text()))
         box.exec()
 
-    def refresh_status(self):
-        try:
-            status = request({"op": "status"})
-            self.state.setText("Контроллер подсветки · " + ("Сон" if status["sleeping"] else "Работает"))
-        except (RuntimeError, OSError, ValueError, KeyError) as e:
+    def refresh_status(self, *, diagnostics=False):
+        seq = self.test_seq
+
+        def ready(reply):
+            if self.closed or seq != self.test_seq:
+                return
+            status = self._show_status(reply)
+            if diagnostics and self.stack.currentIndex() == self.devices_index:
+                self.show_report(status)
+
+        self._request({"op": "status"}, ready, stream=None if diagnostics else "settings-status")
+
+    def _show_status(self, status):
+        if isinstance(status, Exception) or "sleeping" not in status:
+            self.state.setText(str(status) if isinstance(status, Exception) else "Нет связи с контроллером.", "error")
             status = {}
-            self.state.setText(str(e))
+        else:
+            self.state.setText("Контроллер подсветки · " + ("Сон" if status["sleeping"] else "Работает"),
+                               "warning" if status["sleeping"] else "ok")
         self.editor.show_connections(status)
-        self.testing = set(status.get("test_devices", []))
-        self.all_button.setText("Остановить" if self.testing else "Тест всех")
+        if status:
+            self.testing = set(status.get("test_devices", []))
+        self._show_test_buttons()
         for key, widget in self.states.items():
-            self.test_buttons[key].setText("Стоп" if key in self.testing else "Тест")
             rate = status.get("sent_fps", {}).get(key)
             prefix = ""
             if rate is None and key in status.get("last_test", {}):
@@ -543,6 +593,27 @@ class SettingsDialog(QDialog):
         if not MAC:
             self.dota.collect()
 
+    def has_changes(self):
+        self.collect()
+        return (self.library.restored or self.library.settings != self.original
+                or self.library.scenes != self.editor.scenes or self.library.recent != self.editor.recent
+                or self.autostart.isChecked() != self.old_startup)
+
+    def close_for_tray(self):
+        if self.has_changes():
+            buttons = QMessageBox.StandardButton
+            choice = QMessageBox.question(
+                self, "Настройки изменены", "Сохранить изменения перед закрытием настроек?",
+                buttons.Save | buttons.Discard | buttons.Cancel, buttons.Cancel,
+            )
+            if choice == buttons.Save:
+                self.accept()
+                return self.result() == QDialog.DialogCode.Accepted
+            if choice != buttons.Discard:
+                return False
+        self.reject()
+        return True
+
     def export(self, backup):
         name = self.export_name.currentText()
         filename, _ = QFileDialog.getSaveFileName(
@@ -567,13 +638,13 @@ class SettingsDialog(QDialog):
                 self.library.backup(path)
             else:
                 write_json(path, profile_data({name: self.library.scenes[name]}))
-            self.hint.setText("Файл сохранён.")
+            self.hint.setText("Файл сохранён.", "ok")
         except (OSError, ValueError) as e:
             QMessageBox.warning(self, "Ошибка экспорта", str(e))
 
     def read(self, restore):
         if restore and self.editor.dirty:
-            self.hint.setText("Сначала сохрани или отмени правки в редакторе.")
+            self.hint.setText("Сначала сохрани или отмени правки в редакторе.", "warning")
             return
         filename, _ = QFileDialog.getOpenFileName(
             self, "Восстановить копию" if restore else "Импорт профилей", "",
@@ -581,28 +652,52 @@ class SettingsDialog(QDialog):
         if not filename:
             return
         try:
-            self.collect()
             if restore:
-                self.library.restore(Path(filename))
-                self.hint.setText("Копия загружена. Нажми «Сохранить» для восстановления.")
+                # Validate into a separate draft before offering to discard or save anything.
+                incoming = Library(self.library.scenes, self.library.settings, self.library.recent)
+                incoming.restore(Path(filename))
+                if self.has_changes():
+                    buttons = QMessageBox.StandardButton
+                    choice = QMessageBox.question(
+                        self, "Настройки изменены",
+                        "Сохранить текущие настройки и изменения профилей перед загрузкой копии?\n"
+                        "Если не сохранять, эти правки будут потеряны.",
+                        buttons.Save | buttons.Discard | buttons.Cancel, buttons.Cancel,
+                    )
+                    if choice == buttons.Save:
+                        if not self._save():
+                            return
+                        self.old_startup = self.autostart.isChecked()
+                        self.original = deepcopy(self.library.settings)
+                    elif choice == buttons.Discard:
+                        self.autostart.setChecked(self.old_startup)
+                    else:
+                        return
+                self.library = incoming
+                self.hint.setText("Копия загружена. Нажми «Сохранить» для восстановления.", "warning")
             else:
+                self.collect()
                 count = self.library.import_profiles(Path(filename))
-                self.hint.setText(f"Добавлено профилей: {count}. Нажми «Сохранить».")
+                self.hint.setText(f"Добавлено профилей: {count}. Нажми «Сохранить».", "ok")
             self.reload()
         except (OSError, TypeError, KeyError, ValueError, AttributeError, RecursionError, IndexError):
             QMessageBox.warning(self, "Не удалось прочитать файл", "Проверь формат и содержимое файла.")
 
-    def accept(self):
+    def _save(self):
         self.collect()
         if self.library.restored and QMessageBox.question(
             self, "Восстановить копию?", "Заменить текущие профили, настройки и историю цветов данными из копии?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
         ) != QMessageBox.StandardButton.Yes:
-            return
+            return False
         try:
             self.stop_test()
             self.commit(self.library, self.old_startup, self.autostart.isChecked())
         except (OSError, ValueError) as e:
             QMessageBox.warning(self, "Не удалось сохранить настройки", str(e))
-            return
-        super().accept()
+            return False
+        return True
+
+    def accept(self):
+        if self._save():
+            super().accept()

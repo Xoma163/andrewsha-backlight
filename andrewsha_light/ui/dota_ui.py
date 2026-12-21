@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
-from PySide6.QtWidgets import QApplication, QFileDialog, QListWidget, QPushButton, QVBoxLayout
+from PySide6.QtWidgets import QApplication, QFileDialog, QPushButton, QVBoxLayout
 
 from ..core.dota import Match, Slot, overlay
 from ..core.profiles import Scene, profile_names
@@ -11,8 +11,8 @@ from ..windows.dota_gsi import cfg_path, cfg_ready, install_cfg
 from ..windows.dota_heroes import ALIASES, HERO_NAMES
 from ..windows.dota_keys import SCAN_CODES
 from ..windows.dota_paths import find_games, is_game, remember_game
-from .app import button, label
-from .combo import ComboBox
+from .app import StatusLabel, button, label
+from .combo import ComboBox, HintList
 from .effects_ui import EffectPreview
 from .settings_ui import SettingsCheckBox, note, row
 
@@ -71,8 +71,7 @@ class DotaPage:
         line.addSpacing(8)
         self.enabled = SettingsCheckBox("Включить подсветку")
         line.addWidget(self.enabled)
-        self.status = label("")
-        self.status.setWordWrap(True)
+        self.status = StatusLabel()
         line.addWidget(self.status, 1)
         self.setup = note(layout, "")
         paths = row(layout)
@@ -120,7 +119,7 @@ class DotaPage:
 
     def copy_launch_option(self):
         QApplication.clipboard().setText(LAUNCH_OPTION)
-        self.dialog.hint.setText(f"Скопировано: {LAUNCH_OPTION}")
+        self.dialog.hint.setText(f"Скопировано: {LAUNCH_OPTION}", "ok")
 
     def find_game(self):
         selected = self.game.currentText()
@@ -138,7 +137,7 @@ class DotaPage:
             return
         game = Path(path)
         if not is_game(game):
-            self.dialog.hint.setText("Выбери папку «dota 2 beta» с подпапкой game/dota/cfg.")
+            self.dialog.hint.setText("Выбери папку «dota 2 beta» с подпапкой game/dota/cfg.", "warning")
             return
         if self.game.findText(str(game)) < 0:
             self.game.addItem(str(game))
@@ -168,7 +167,7 @@ class DotaPage:
                     can_connect = True
                     text = "Нажми «Подключить Dota 2». Кнопка создаст файл, без которого игра не передаёт данные матча."
         self.setup.setText("1. " + text)
-        self.setup.setStyleSheet("color:#79e9d0" if ready else "")
+        self.setup.setStyleSheet("color:#79e9d0" if ready else "color:#e8bb6c" if not can_connect else "")
         self.connect_button.setVisible(not ready)
         self.connect_button.setEnabled(can_connect)
 
@@ -178,17 +177,17 @@ class DotaPage:
             install_cfg(self.dialog.folder, game)
             remember_game(self.dialog.folder, game)
         except (OSError, ValueError) as e:
-            self.dialog.hint.setText(str(e))
+            self.dialog.hint.setText(str(e), "error")
             self.check_game()
             return
         self.check_game()
         self.enabled.setChecked(True)
-        self.dialog.hint.setText("Файл подключения создан. Проверь параметры запуска и сохрани настройки.")
+        self.dialog.hint.setText("Файл подключения создан. Проверь параметры запуска и сохрани настройки.", "ok")
 
     def refresh(self):
         ctrl = self.dialog.editor.controller
         if ctrl:
-            self.status.setText(ctrl.dota_status())
+            self.status.setText(ctrl.dota_status(), "error" if ctrl.dota_error else "info")
 
     def reload(self):
         library = self.dialog.library
@@ -236,7 +235,7 @@ class DotaPage:
         self.hero.completer().setFilterMode(Qt.MatchFlag.MatchContains)
         top.addWidget(self.hero, 1)
         top.addWidget(label("+", "heading"))
-        self.profile = ComboBox(flexible=True)
+        self.profile = ComboBox(flexible=True, profiles=True)
         self.profile.setAccessibleName("Профиль героя")
         self.profile.activated.connect(self.preview_profile)
         top.addWidget(self.profile, 1)
@@ -245,7 +244,7 @@ class DotaPage:
         left = QVBoxLayout()
         left.setSpacing(5)
         body.addLayout(left, 2)
-        self.list = QListWidget()
+        self.list = HintList("Пока нет привязок.\nВыбери героя и профиль,\nзатем нажми «Назначить».")
         self.list.setAccessibleName("Привязки героев Dota 2")
         self.list.setStyleSheet("QListWidget::item {padding:2px 6px}")
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -304,19 +303,19 @@ class DotaPage:
         query = self.hero.currentText().casefold().strip()
         hero = self.heroes.get(query)
         if not hero:
-            self.dialog.hint.setText("Выбери героя из списка.")
+            self.dialog.hint.setText("Выбери героя из списка.", "warning")
             return
         self.mapping[hero] = self.profile.currentText()
         self.update_rules()
         self.list.setCurrentRow(self.names.index(hero))
-        self.dialog.hint.setText("Нажми «Сохранить», чтобы применить привязки.")
+        self.dialog.hint.setText("Нажми «Сохранить», чтобы применить привязки.", "ok")
 
     def remove(self):
         index = self.list.currentRow()
         if index >= 0:
             del self.mapping[self.names[index]]
             self.update_rules()
-            self.dialog.hint.setText("Привязка будет удалена после сохранения.")
+            self.dialog.hint.setText("Привязка будет удалена после сохранения.", "warning")
 
     def preview_profile(self):
         profile = self.profile.currentText()
@@ -335,7 +334,7 @@ class DotaPage:
             self.description.setText("Здоровье 65%, мана 40%. На первую способность не хватает маны, "
                                      "вторая перезаряжается.")
         else:
-            self.description.setText("Выбери героя и профиль, затем нажми «Назначить». Без привязки действует обычная подсветка.")
+            self.description.setText("В матче меняется только клавиатура. Без привязки действует обычная подсветка.")
         self.preview.interval = round(1000 / self.dialog.fps["keyboard"].currentData())
         self.preview.display(scene)
         if self.dialog.stack.currentIndex() != self.dialog.dota_index:

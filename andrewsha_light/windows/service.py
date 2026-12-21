@@ -69,7 +69,7 @@ class LightingService(win32serviceutil.ServiceFramework):
                 self.engine.suspend()
             elif event_type in (win32con.PBT_APMRESUMEAUTOMATIC, win32con.PBT_APMRESUMESUSPEND,
                                 win32con.PBT_APMRESUMECRITICAL):
-                self.engine.resume()
+                self.engine.resume(critical=event_type == win32con.PBT_APMRESUMECRITICAL)
         return 0
 
     def SvcDoRun(self):

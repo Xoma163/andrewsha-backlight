@@ -181,6 +181,97 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(control.applied, engine.scene)
         self.assertEqual(control.editor.active, "main")
 
+    def test_second_windows_resume_keeps_unlocked_scene_and_deadline(self):
+        engine = Engine(None, {device: Mock() for device in DEVICE_ZONES})
+        control = self.idle_controller(idle_enabled=False, power={"wake": "profile:Игра"},
+                                       session={"lock": "off", "unlock": "default"})
+        self.send.side_effect = engine.request
+        control.select("main")
+        control.session_changed(True)
+        service = Mock(engine=engine)
+        def power(event):
+            LightingService.SvcOtherEx(service, win32service.SERVICE_CONTROL_POWEREVENT, event, None)
+
+        power(win32con.PBT_APMSUSPEND)
+        power(win32con.PBT_APMRESUMEAUTOMATIC)
+        engine.tick()
+        control.power_resumed()
+        control.session_changed(False)
+        deadline = engine.reapply_at
+        power(win32con.PBT_APMRESUMESUSPEND)
+        self.assertEqual(engine.reapply_at, deadline)
+        self.assertEqual(engine.scene, self.scenes["main"])
+        power(win32con.PBT_APMRESUMECRITICAL)
+        self.assertEqual(engine.scene, self.scenes["Игра"])
+
+    def test_kvm_does_not_report_previous_connection_as_confirmed(self):
+        control = self.idle_controller(idle_enabled=False)
+        self.send.return_value = {"errors": {}, "keyboard_pending": True}
+        control.send_device("keyboard")
+        status = control.editor.status
+        self.assertEqual(status.tone, "warning")
+        self.send.return_value = {"errors": {}, "connected": ["keyboard"], "keyboard_pending": True}
+        control.check_connections()
+        self.assertEqual(status.tone, "warning")
+        self.send.return_value["keyboard_pending"] = False
+        control.check_connections()
+        self.assertEqual(status.tone, "ok")
+
+    def test_failed_keyboard_restore_does_not_claim_success(self):
+        control = self.idle_controller(idle_enabled=False)
+        control.idle = "keyboard"
+        control.apply_policy()
+        self.send.return_value = {"errors": {"keyboard": "offline"}}
+        control.idle = None
+        control.apply_policy()
+        self.assertEqual(control.editor.status.tone, "error")
+        self.assertIn("offline", control.editor.status.text())
+        self.assertNotIn("восстановлена", control.editor.status.text())
+        self.assertFalse(control.retry.isActive())  # The engine owns hardware retries.
+        self.send.return_value = {"errors": {}, "connected": []}
+        control.check_connections()
+        self.assertEqual(control.editor.status.tone, "error")
+        self.send.return_value = {"errors": {}, "connected": ["keyboard"]}
+        control.check_connections()
+        self.assertEqual(control.editor.status.tone, "ok")
+        self.assertNotIn("ошибка", control.tray.setToolTip.call_args.args[0])
+
+    def test_live_exit_reverts_only_previews_not_explicit_apply(self):
+        engine = Engine(None, {device: Mock() for device in DEVICE_ZONES})
+        control = self.idle_controller(idle_enabled=False, live=True)
+        self.send.side_effect = engine.request
+        control.select("main")
+        editor = control.editor
+        editor.paint_color("#ffee00")
+        self.assertEqual(editor.status.tone, "warning")
+        control.flush_preview()
+        self.assertIn("не сохранены", editor.status.text())
+        editor.open_page(2)
+        editor.paint_color("#ccddee")
+        control.send_device("memory")
+        self.assertEqual(engine.scene.colors["keys"][50], "#ffee00")
+        self.send.reset_mock()
+        control.stop()
+        self.assertEqual(engine.scene.colors["keys"], self.scenes["main"].colors["keys"])
+        self.assertEqual(engine.scene.colors["ram71"][0], "#ccddee")
+        self.assertEqual(self.send.call_count, 1)
+        self.assertNotIn("base", self.send.call_args.args[0])
+
+    def test_tray_tooltip_and_apply_controls_follow_policy(self):
+        control = self.idle_controller(idle_enabled=False)
+        editor = control.editor
+        control.foreground("game.exe")
+        self.assertIn("Игра", control.tray.setToolTip.call_args.args[0])
+        self.assertEqual(editor.profiles.currentText(), "main")
+        self.assertEqual(editor.profiles.toolTip(), "main")
+        control.change(replace(control.settings, enabled=False))
+        self.assertTrue(all(not b.isEnabled() and "События" in b.toolTip() for b in editor.send_buttons.values()))
+        control.settings.output.devices["keyboard"] = False
+        control.select("main")
+        self.assertFalse(editor.send_key.isEnabled())
+        self.assertIn("Устройства", editor.send_key.toolTip())
+        self.assertTrue(editor.send_case.isEnabled())
+
     def test_keep_lock_scene_and_manual_off(self):
         control = self.idle_controller(idle_enabled=False, session={"lock": "profile:Игра", "unlock": "keep"})
         control.session_changed(True)
@@ -643,6 +734,86 @@ class EngineTest(unittest.TestCase):
         service = Mock(engine=self.engine)
         LightingService.SvcOtherEx(service, win32service.SERVICE_CONTROL_DEVICEEVENT,
                                    event, ctypes.addressof(data))
+
+    @patch("andrewsha_light.core.engine.monotonic", return_value=1)
+    def test_kvm_defers_restore_and_merges_profile_and_manual_updates(self, clock):
+        engine = self.engine
+        engine.reapply_at = 1
+        engine.keyboard_event(True)
+        self.assertAlmostEqual(engine.tick(), .35)
+        keyboard = self.outputs["keyboard"]
+        keyboard.assert_not_called()
+        for key in ("case", "memory", "monitor"):
+            self.outputs[key].assert_called_once()
+        clock.return_value = 1.1
+        profile = Scene.solid("#223344")
+        self.assertTrue(engine.request({"op": "profile", "scene": vars(profile)})["keyboard_pending"])
+        self.outputs["case"].assert_called_with(profile)
+        for color in ("#445566", "#667788"):
+            latest = Scene.solid(color)
+            reply = engine.request({"op": "device", "device": "keyboard", "scene": vars(latest)})
+            self.assertTrue(reply["keyboard_pending"])
+        clock.return_value = 1.349
+        engine.tick()
+        keyboard.assert_not_called()
+        clock.return_value = 1.35
+        engine.tick()
+        engine.tick()
+        keyboard.assert_called_once()
+        self.assertEqual(keyboard.call_args.args[0].colors["keys"], latest.colors["keys"])
+        self.assertEqual(self.outputs["case"].call_count, 2)
+        self.assertFalse(engine.request({"op": "status"})["keyboard_pending"])
+        self.assertEqual(decode(json.loads(self.path.read_text())), self.base)
+
+    @patch("andrewsha_light.core.engine.monotonic", return_value=1)
+    def test_kvm_ipc_before_tick_and_repeated_connection_restart_delay(self, clock):
+        engine = self.engine
+        engine.reapply_at = None
+        engine.keyboard_event(True)
+        scene = Scene.solid("#112233")
+        scene.effects["keyboard"] = "scanner"
+        engine.request({"op": "profile", "scene": vars(scene)})
+        keyboard = self.outputs["keyboard"]
+        keyboard.assert_not_called()
+        clock.return_value = 1.25
+        engine.keyboard_event(True)
+        engine.tick()
+        clock.return_value = 1.4
+        engine.tick()
+        keyboard.assert_not_called()
+        clock.return_value = 1.6
+        engine.reapply_at = 1.6
+        engine.tick()
+        keyboard.assert_called_once()
+        self.assertIn("keyboard", engine.next_frame)
+        self.assertIsNone(engine.keyboard_ready_at)
+
+    @patch("andrewsha_light.core.engine.monotonic", return_value=1)
+    def test_kvm_disconnect_or_disable_cancels_waiting_write(self, clock):
+        engine = self.engine
+        engine.reapply_at = None
+        engine.keyboard_event(True)
+        engine.tick()
+        engine.keyboard_event(False)
+        engine.tick()
+        clock.return_value = 2
+        engine.tick()
+        self.assertIsNone(engine.keyboard_ready_at)
+        engine.keyboard_event(True)
+        engine.tick()
+        options = asdict(engine.options)
+        options["devices"]["keyboard"] = False
+        engine.request({"op": "profile", "scene": vars(self.base), "base": vars(self.base), "output": options})
+        clock.return_value = 3
+        engine.tick()
+        self.outputs["keyboard"].assert_not_called()
+        self.assertIsNone(engine.keyboard_ready_at)
+
+    def test_kvm_notification_during_profile_send_marks_reply_pending(self):
+        self.outputs["case"].side_effect = lambda _: self.engine.keyboard_event(True)
+        reply = self.engine.request({"op": "profile", "scene": vars(self.base)})
+        self.assertTrue(reply["keyboard_pending"])
+        self.assertTrue(self.engine.request({"op": "status"})["keyboard_pending"])
 
     def test_kvm_restores_current_keyboard_only_and_skips_old_backoff(self):
         ready = Event()

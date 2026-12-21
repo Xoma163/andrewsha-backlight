@@ -1,6 +1,7 @@
 """Cross-platform tests for the Mac bundle. Never open physical USB devices."""
 
 import os
+import plistlib
 import subprocess
 import sys
 import unittest
@@ -15,7 +16,7 @@ from andrewsha_light.core.storage import load_profiles, write_json
 from andrewsha_light.hardware.devices import RAZER, Endpoint, KeyboardStream, apply_scene
 from andrewsha_light.macos import usb as mac_hid
 from andrewsha_light.macos.controller import MacController
-from andrewsha_light.macos.session import set_startup
+from andrewsha_light.macos.session import LABEL, set_startup, startup_enabled
 from tools.mac_seed import seed
 
 
@@ -60,7 +61,7 @@ with TemporaryDirectory() as folder:
     assert settings.resolve('safari.app') == 'other' and settings.resolve('game.exe') == 'main'
     library = Library(scenes, settings, [])
     rules = RulesPage(editor, library.settings, [])
-    with patch('andrewsha_light.ui.settings_ui.shortcut', return_value=Path(folder)/'dummy.plist'):
+    with patch.object(Path, 'home', return_value=Path(folder)):
         dialog = SettingsDialog(editor, library, rules, None)
         assert [dialog.nav.item(i).text() for i in range(dialog.nav.count())] == [
             'Общие', 'Устройства', 'События', 'Профили', 'Автопрофили', 'О программе']
@@ -142,7 +143,8 @@ with TemporaryDirectory() as folder:
             worker._scan()
             self.assertEqual([call.args[0] for call in locate.call_args_list], [RAZER, RAZER])
         engine._handle_keyboard_event(1)
-        self.assertEqual(set(engine.retry), {"keyboard"})
+        self.assertAlmostEqual(engine.keyboard_ready_at, 1.35)
+        self.assertFalse(engine.retry)
         with patch("andrewsha_light.core.engine.monotonic", return_value=1.5):
             engine.tick()
         engine.outputs["keyboard"].assert_called_once()
@@ -217,11 +219,28 @@ with TemporaryDirectory() as folder:
             with patch("andrewsha_light.macos.session.shortcut", return_value=path), \
                     patch.object(sys, "frozen", True, create=True), \
                     patch.object(sys, "executable", str(Path(tmp) / "test.app/Contents/MacOS/andrewsha-light")):
+                self.assertFalse(startup_enabled())
                 set_startup(True)
-                self.assertIn(b"--tray", path.read_bytes())
+                self.assertTrue(startup_enabled())
+                original = path.read_bytes()
+                with patch.object(Path, "is_symlink", return_value=True):
+                    self.assertRaises(OSError, startup_enabled)
+                    self.assertRaises(OSError, set_startup, True)
+                    self.assertRaises(OSError, set_startup, False)
+                moved = Path(tmp) / "Applications/test.app/Contents/MacOS/andrewsha-light"
+                with patch.object(sys, "executable", str(moved)):
+                    self.assertFalse(startup_enabled())
+                    self.assertEqual(path.read_bytes(), original)
+                    set_startup(True)
+                    self.assertTrue(startup_enabled())
+                    self.assertEqual(plistlib.loads(path.read_bytes())["ProgramArguments"],
+                                     [str(moved.resolve()), "--tray"])
                 set_startup(False)
                 self.assertFalse(path.exists())
-                path.write_bytes(b"unrelated")
-                with self.assertRaises(OSError):
-                    set_startup(False)
-                self.assertEqual(path.read_bytes(), b"unrelated")
+                for data in (b"unrelated", b"<plist><dict>", plistlib.dumps({"Label": "other"}),
+                             plistlib.dumps({"Label": LABEL, "ProgramArguments": "bad"})):
+                    path.write_bytes(data)
+                    self.assertRaises(OSError, startup_enabled)
+                    self.assertRaises(OSError, set_startup, True)
+                    self.assertRaises(OSError, set_startup, False)
+                    self.assertEqual(path.read_bytes(), data)

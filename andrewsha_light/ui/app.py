@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSlider,
     QStackedWidget,
     QVBoxLayout,
@@ -38,6 +39,7 @@ from ..core.profiles import (
     effects_for,
     import_orp,
     profile_names,
+    valid_profile_name,
 )
 from ..core.storage import load_profiles, read_json, save_profiles, write_json
 from ..hardware.devices import MSI, RAZER, apply_scene
@@ -117,6 +119,7 @@ QPushButton#zone {text-align:left;padding:8px 16px;font-weight:600}
 QPushButton:checked {background:#193638;color:#8defd8;border-color:#68e6ca}
 QPushButton#primary {background:#79e9d0;color:#0f2325;font-weight:600;border-color:#79e9d0}
 QPushButton#primary:hover {background:#a0f6e4}
+QPushButton#primary:disabled {background:#202a38;color:#94a3b7;border-color:#344251}
 QSlider::groove:horizontal {height:5px;background:#334051;border-radius:2px}
 QSlider::sub-page:horizontal {background:#73e7cd;border-radius:2px}
 QSlider::handle:horizontal {width:14px;margin:-5px 0;background:#e6fffa;border-radius:7px}
@@ -145,6 +148,25 @@ def label(text, role="muted"):
     widget.setTextFormat(Qt.TextFormat.PlainText)
     widget.setObjectName(role)
     return widget
+
+
+class StatusLabel(QLabel):
+    COLORS = {"info": "#a5b2c6", "ok": "#7ce9cf", "warning": "#e8bb6c", "error": "#ff929e"}
+
+    def __init__(self, text=""):
+        super().__init__()
+        self.revision = 0
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setWordWrap(True)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setText(text)
+
+    def setText(self, text, tone="info"):
+        self.revision += 1
+        self.tone = tone
+        self.setStyleSheet(f"font-size:13px;color:{self.COLORS[tone]}")
+        self.setToolTip(text if len(text) > 80 else "")
+        super().setText(text)
 
 
 def button(text, callback, role=""):
@@ -471,10 +493,11 @@ class Editor(QWidget):
         self.recent = read_recent(self.history_path)
         self.setWindowTitle(EDITOR_TITLE)
         self.setStyleSheet(STYLE.replace("Segoe UI", "Helvetica Neue") if MAC else STYLE)
-        self.resize(1150, 750)
+        area = self.screen().availableGeometry()
+        self.resize(min(1150, area.width() - 20), min(750, area.height() - 44))
         root = QVBoxLayout(self)
-        root.setContentsMargins(24, 18, 24, 18)
-        root.setSpacing(12)
+        root.setContentsMargins(24, 12, 24, 12)
+        root.setSpacing(8)
 
         def row(parent=root):
             box = QHBoxLayout()
@@ -497,12 +520,12 @@ class Editor(QWidget):
         self.automation = IconButton("settings", "Настройки", lambda: self.configure.emit())
         top.addWidget(self.automation)
         top.addWidget(label("Профиль"))
-        self.profiles = ComboBox()
+        self.profiles = ComboBox(flexible=True, profiles=True)
         self.profiles.setAccessibleName("Профиль подсветки")
         self.profiles.addItems(profile_names(scenes))
         self.profiles.setCurrentText(self.active)
-        self.profiles.setToolTip("Выбор сразу применяет профиль ко всем устройствам и делает его основным.")
-        self.profiles.setMinimumWidth(155)
+        self.profiles.setAccessibleDescription("Выбор применяет профиль и делает его основным.")
+        self.profiles.setMinimumWidth(185)
         self.profiles.setMaximumWidth(320)
         self.profiles.textActivated.connect(self.switch)
         top.addWidget(self.profiles)
@@ -513,7 +536,7 @@ class Editor(QWidget):
         for widget in (self.save_button, self.rename_button, self.clone_button, self.delete_button):
             top.addWidget(widget)
 
-        root.addSpacing(20)
+        root.addSpacing(4)
         navigation = row()
         self.tabs = []
         self.pages = QStackedWidget()
@@ -649,17 +672,29 @@ class Editor(QWidget):
         dim.addWidget(self.effects_button)
 
         bottom = row()
-        self.status = label("Выбор профиля меняет подсветку всех устройств.")
-        self.status.setWordWrap(True)
+        self.status = StatusLabel("Выбор профиля меняет подсветку всех устройств.")
         bottom.addWidget(self.status, 1)
         self.send_key = button("Применить на клавиатуре", lambda: self.send(RAZER), "primary")
         self.send_case = button("Применить на корпусе", lambda: self.send(MSI), "primary")
         self.send_memory = button("Применить на ОЗУ", self.send_ram, "primary")
         self.send_monitor = button("Применить на мониторе", self.apply_monitor, "primary")
-        for item in (self.send_key, self.send_case, self.send_memory, self.send_monitor):
+        self.send_buttons = dict(zip(PAGE_DEVICES, (self.send_key, self.send_case, self.send_memory, self.send_monitor),
+                                     strict=True))
+        for item in self.send_buttons.values():
             bottom.addWidget(item)
         self.restore_scope_selection()
         self.open_page(0)
+
+    def update_output_controls(self, settings):
+        for device, item in self.send_buttons.items():
+            reason = ""
+            if not settings.enabled:
+                reason = "Включи подсветку в настройках, раздел «События»."
+            elif not settings.output.devices[device]:
+                reason = "Включи управление в настройках, раздел «Устройства»."
+            item.setEnabled(not reason)
+            item.setToolTip(reason or "Применить только к этому устройству без сохранения профиля.")
+            item.setAccessibleDescription(item.toolTip())
 
     def open_page(self, index):
         if MAC and PAGE_DEVICES[index] not in MAC_DEVICES:
@@ -703,7 +738,7 @@ class Editor(QWidget):
         try:
             write_json(self.history_path, self.recent)
         except OSError:
-            self.status.setText("Не удалось сохранить историю цветов на диск.")
+            self.status.setText("Не удалось сохранить историю цветов на диск.", "error")
 
     def targets(self):
         if self.target in self.led_selection:
@@ -984,8 +1019,8 @@ class Editor(QWidget):
             del self.past[:-HISTORY_LIMIT]
             self.future.clear()
         self.dirty = self.is_modified()
-        self.status.setText("Изменения не сохранены · только предпросмотр" if self.dirty
-                            else "Настройки совпадают с сохранённым профилем.")
+        self.status.setText("Предпросмотр · изменения не сохранены" if self.dirty
+                            else "Настройки совпадают с сохранённым профилем.", "warning" if self.dirty else "info")
         self.refresh()
         if before != self.scene:
             self.preview.emit(PAGE_DEVICES[self.pages.currentIndex()])
@@ -1005,7 +1040,8 @@ class Editor(QWidget):
         self.restore_scope_selection()
         self.dirty = self.is_modified()
         self.open_page(page)
-        self.status.setText(f"{message} · предпросмотр")
+        self.status.setText(f"{message} · предпросмотр" if self.dirty else f"{message} · как в сохранённом профиле",
+                            "warning" if self.dirty else "info")
         self.preview.emit(PAGE_DEVICES[page])
 
     def undo(self):
@@ -1065,7 +1101,7 @@ class Editor(QWidget):
         try:
             mime = copy_pixels(self.scene, device, set(self.selected_pixels()))
         except ValueError as e:
-            self.status.setText(str(e))
+            self.status.setText(str(e), "warning")
             return
         QApplication.clipboard().setMimeData(mime)
         self.status.setText(shortcut_text("Выделение скопировано. Для вставки нажми Ctrl+V."))
@@ -1077,18 +1113,18 @@ class Editor(QWidget):
             self.scene, color, fallback = paste_pixels(
                 before, device, set(self.selected_pixels()), QApplication.clipboard().mimeData())
         except ValueError as e:
-            self.status.setText(str(e))
+            self.status.setText(str(e), "warning")
             return
         self.display_color()
         self.changed(before)
         self.remember(color)
         if fallback:
-            self.status.setText("Вставлены только цвета: эффект недоступен для этого выделения.")
+            self.status.setText("Вставлены только цвета: эффект недоступен для этого выделения.", "warning")
 
     def use_hex(self):
         text = "#" + self.hex.text().strip().removeprefix("#")
         if not HEX.fullmatch(text):
-            self.status.setText("Введи цвет в формате #RRGGBB.")
+            self.status.setText("Введи цвет в формате #RRGGBB.", "warning")
             return
         self.paint_color(text)
 
@@ -1101,7 +1137,7 @@ class Editor(QWidget):
     def paint_color(self, color):
         selection = list(self.selected_pixels())
         if not selection:
-            self.status.setText("Сначала выбери клавиши, светодиоды или зону.")
+            self.status.setText("Сначала выбери клавиши, светодиоды или зону.", "warning")
             return
         self.hex.setText(color)
         before = deepcopy(self.scene)
@@ -1163,7 +1199,7 @@ class Editor(QWidget):
         self.active = name
         self.profiles.setCurrentText(name)
         self.dirty = False
-        self.status.setText("Профили сохранены локально · подсветка не менялась")
+        self.status.setText("Профиль сохранён локально.", "ok")
         self.refresh()
         self.saved.emit(name)
         return True
@@ -1176,8 +1212,8 @@ class Editor(QWidget):
         if rename and name == self.active:
             return
         taken = {k.casefold() for k in self.scenes if not rename or k != self.active}
-        if not name or len(name) > 48 or any(ord(ch) < 32 for ch in name) or name.casefold() in taken:
-            self.status.setText("Нужно уникальное имя от 1 до 48 символов.")
+        if not valid_profile_name(name) or name.casefold() in taken:
+            self.status.setText("Нужно уникальное имя от 1 до 48 символов.", "warning")
             return
         return name
 
@@ -1248,12 +1284,12 @@ class Editor(QWidget):
         self.profiles.addItems(profile_names(updated))
         if new_name is None:
             self.show_profile(settings.default)
-            self.status.setText("Профиль удалён.")
+            self.status.setText("Профиль удалён.", "ok")
         else:
             self.active = new_name
             self.profiles.setCurrentText(new_name)
             self.refresh()
-            self.status.setText("Профиль переименован. Привязки обновлены.")
+            self.status.setText("Профиль переименован. Привязки обновлены.", "ok")
         if self.controller:
             self.controller.settings = settings
             self.controller.sync_base = True
@@ -1265,9 +1301,9 @@ class Editor(QWidget):
             return
         try:
             apply_scene(endpoint, self.scene)
-            self.status.setText(f"{endpoint.label}: цвета отправлены.")
+            self.status.setText(f"{endpoint.label}: цвета отправлены.", "ok")
         except (OSError, ValueError, RuntimeError) as e:
-            self.status.setText(f"Ошибка: {e}")
+            self.status.setText(f"Ошибка: {e}", "error")
 
     def apply_monitor(self):
         if MAC:
@@ -1278,9 +1314,9 @@ class Editor(QWidget):
         monitor = Monitor()
         try:
             monitor.apply(self.scene)
-            self.status.setText("Монитор: цвета отправлены.")
+            self.status.setText("Монитор: цвета отправлены.", "ok")
         except (OSError, ValueError, RuntimeError) as e:
-            self.status.setText(f"Монитор: {e}")
+            self.status.setText(f"Монитор: {e}", "error")
         finally:
             monitor.close()
 
@@ -1292,9 +1328,9 @@ class Editor(QWidget):
             return
         try:
             apply_memory(self.scene)
-            self.status.setText("ОЗУ: цвета отправлены на обе планки.")
+            self.status.setText("ОЗУ: цвета отправлены на обе планки.", "ok")
         except (OSError, ValueError, RuntimeError) as e:
-            self.status.setText(f"ОЗУ: {e}")
+            self.status.setText(f"ОЗУ: {e}", "error")
 
     def moveEvent(self, event):
         super().moveEvent(event)
@@ -1322,5 +1358,5 @@ def open_editor():
     scenes, warning = initial_scenes((data_dir() if MAC else Path(os.environ["APPDATA"])) / "OpenRGB")
     editor = Editor(path, scenes)
     if warning:
-        editor.status.setText(warning)
+        editor.status.setText(warning, "warning")
     return editor
